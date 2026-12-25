@@ -136,7 +136,7 @@ fn node_discovery_distinguishes_supported_unsupported_absent_and_transient() {
     assert_eq!(binding, ProducerBinding::capture(&producer).unwrap());
     assert_eq!(found.version, SUPPORTED_NODE_VERSION);
 
-    let wrong = format!(
+    let patch_bump = format!(
         "{{\"version\":\"v26.7.1\",\"arch\":\"{}\",\"tag\":\"12345678\",\"uid\":{}}}",
         std::env::consts::ARCH.replace("aarch64", "arm64"),
         unsafe { libc::geteuid() }
@@ -145,17 +145,40 @@ fn node_discovery_distinguishes_supported_unsupported_absent_and_transient() {
         &producer,
         format!(
             "#!/bin/sh\nprintf '%s\\n' '{}'\n",
-            wrong.replace('\'', "'\\''")
+            patch_bump.replace('\'', "'\\''")
         ),
     )
     .unwrap();
-    let error = discover_producer_at(
+    let (_, _, bumped) = discover_producer_at(
         std::slice::from_ref(&producer),
         &|| false,
         PRODUCER_QUERY_BUDGET,
     )
-    .unwrap_err();
-    assert_eq!(error.availability(), ToolCacheAvailability::Unsupported);
+    .unwrap();
+    assert_eq!(bumped.version, "v26.7.1");
+
+    for unsupported_version in ["v26.6.9", "v27.0.0"] {
+        let wrong = format!(
+            "{{\"version\":\"{unsupported_version}\",\"arch\":\"{}\",\"tag\":\"12345678\",\"uid\":{}}}",
+            std::env::consts::ARCH.replace("aarch64", "arm64"),
+            unsafe { libc::geteuid() }
+        );
+        fs::write(
+            &producer,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+                wrong.replace('\'', "'\\''")
+            ),
+        )
+        .unwrap();
+        let error = discover_producer_at(
+            std::slice::from_ref(&producer),
+            &|| false,
+            PRODUCER_QUERY_BUDGET,
+        )
+        .unwrap_err();
+        assert_eq!(error.availability(), ToolCacheAvailability::Unsupported);
+    }
 
     let missing = fixture.temp.join("missing-bin");
     let error = discover_producer_at(

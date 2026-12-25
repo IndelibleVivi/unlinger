@@ -423,7 +423,7 @@ impl HistoryStore {
         }
         tx.commit()?;
         drop(connection);
-        if snapshot.proves_complete_exact_identity_coverage() {
+        if snapshot.proves_exact_or_unlinked_identity_coverage() {
             let cutoff = snapshot
                 .observed_at_unix_millis
                 .saturating_sub(14 * 24 * 60 * 60 * 1000)
@@ -443,7 +443,16 @@ impl HistoryStore {
                             == Some(scope.task_id.as_str())
                             || bindings.iter().any(|binding| {
                                 binding.task_id == scope.task_id
-                                    && binding.controller.exact_match(&process.identity)
+                                    && (binding.controller.exact_match(&process.identity)
+                                        || (process.has_verified_unlinked_executable()
+                                            && binding.controller.pid == process.pid()
+                                            && binding.controller.started_at_unix_micros
+                                                == process.identity.started_at_unix_micros
+                                            && binding
+                                                .controller
+                                                .executable_device
+                                                .zip(binding.controller.executable_inode)
+                                                == process.runtime.unlinked_region_identity))
                             })
                     })
                 {

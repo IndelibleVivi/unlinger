@@ -21,14 +21,18 @@ Doctor coverage separates `executable_path_unavailable` from
 `executable_vnode_unavailable`: a missing/invalid native path is different from a
 returned path whose mapped executable identity could not be proved.
 `executable_path_missing_without_errno` counts the narrower native zero-return,
-zero-errno case. These facts also appear in `doctor --source-only --json`
-and dry-run coverage. An incomplete executable still contributes to
-`executable_identity_unavailable` and remains protected; a successful snapshot
-or healthy source doctor does not prove complete classification coverage.
+zero-errno case, while `executable_path_unlinked` counts live processes whose
+`proc_pidpath` explicitly returned `(0, ENOENT)` (typically auto-updated apps or
+CLIs still running an unlinked binary). These facts also appear in
+`doctor --source-only --json` and dry-run coverage. An incomplete executable
+still contributes to `executable_identity_unavailable` and remains ineligible
+for `signal_exact`; verified unlinked unrelated processes with intact argv only
+avoid poisoning unrelated clone-reference checks and 14-day absence retirement.
 
-doctor 现在区分 native path 不可读与 mapped vnode 身份不完整，并单独保留“零返回且
-没有 errno”的计数。这些是无路径的诊断事实，不是清理许可；不会用另一个映射、
-进程名称或一次成功扫描来补造缺失身份。
+doctor 现在区分 native path 不可读、mapped vnode 身份不完整、“零返回且没有 errno”
+以及显式 `ENOENT` 已unlink可执行文件（`executable_path_unlinked`）。这些都是无路径
+诊断事实，不会放宽 `signal_exact` 对目标进程的校验；只有经内核证实 `vst_nlink == 0`
+且参数完整的无关已更新进程，才不会继续阻塞 Chrome clone 引用检查与 14 天缺席退场。
 
 ## 2. Keep an isolated daemon open / 交互式临时 daemon
 
@@ -114,9 +118,9 @@ Acceptance keeps report-only mode. After reviewing [support](SUPPORT.md) and [sa
 "$UNLINGER_CLI" service set-mode report-only --json
 ```
 
-`enforce` authorizes four bounded operations. It enables automatic process cleanup for CONFIRMED sessions under every existing protection, stability and lifetime gate, and it enables directory deletion inside exactly one admitted storage family: the current user's `com.google.Chrome.code_sign_clone` clone root beside the macOS per-user temporary directory, and only its `code_sign_clone.*` candidate directories that the scanner admitted, proved present unchanged across two consecutive observations, and proved unreferenced by an exact executable or absolute-argv path or a matching `--type=code-sign-clone-cleanup` helper. It also permits weekly native `uv 0.11.20 cache prune` at the default `~/.cache/uv`, including uv-owned cached execution environments, under the producer lock; a proved busy refusal waits for the next 15-minute opportunity. The fourth operation is weekly removal of format-validated regular files from the exact Node 26.7.0/Apple-Silicon default compile-cache bucket; it never removes a directory or adopts a custom cache location. Browser profiles, downloads, cookies, authentication state, project `.venv`, user artifacts, other users' files and unadmitted cache families remain excluded. Report-only observes without mutating any of these four families.
+`enforce` authorizes four bounded operations. It enables automatic process cleanup for CONFIRMED sessions under every existing protection, stability and lifetime gate, and it enables directory deletion inside exactly one admitted storage family: the current user's `com.google.Chrome.code_sign_clone` clone root beside the macOS per-user temporary directory, and only its `code_sign_clone.*` candidate directories that the scanner admitted, proved present unchanged across two consecutive observations, and proved unreferenced by an exact executable or absolute-argv path or a matching `--type=code-sign-clone-cleanup` helper. It also permits weekly native `uv 0.11.20..=0.20.x cache prune` at the default `~/.cache/uv`, including uv-owned cached execution environments, under the producer lock; a proved busy refusal waits for the next 15-minute opportunity. The fourth operation is weekly removal of format-validated regular files from the Node `26.7.0+` (`v26.x`) / Apple-Silicon default compile-cache bucket; it never removes a directory or adopts a custom cache location. Browser profiles, downloads, cookies, authentication state, project `.venv`, user artifacts, other users' files and unadmitted cache families remain excluded. Report-only observes without mutating any of these four families.
 
-`enforce` 只授权四类有界操作。一是在全部既有保护、稳定性与生命周期门槛下清理已确认（CONFIRMED）的进程；二是只在一个被明确接纳的存储家族内删除目录：当前用户在 macOS 每用户临时目录旁的 `com.google.Chrome.code_sign_clone` clone 根，并且只限其中经扫描器接纳、连续两次观察保持同一身份、且被证明没有任何精确可执行文件/绝对 argv 路径或匹配的 `--type=code-sign-clone-cleanup` helper 引用的 `code_sign_clone.*` 候选目录。第三类是在原生锁保护下，每周对默认 `~/.cache/uv` 执行 `uv 0.11.20 cache prune`，包含 uv 自己的缓存执行环境；明确的锁忙碌拒绝会等待下一次 15 分钟观察机会。第四类是按周移除 Apple Silicon 上精确 Node 26.7.0 默认编译缓存 bucket 中经过格式验证的普通文件，不删除目录，也不接管自定义缓存位置。浏览器 profile、下载、cookie、登录状态、项目 `.venv`、用户成果、其他用户的文件及未接纳的缓存家族仍不纳入。report-only 仅观察，不执行这四类变更。
+`enforce` 只授权四类有界操作。一是在全部既有保护、稳定性与生命周期门槛下清理已确认（CONFIRMED）的进程；二是只在一个被明确接纳的存储家族内删除目录：当前用户在 macOS 每用户临时目录旁的 `com.google.Chrome.code_sign_clone` clone 根，并且只限其中经扫描器接纳、连续两次观察保持同一身份、且被证明没有任何精确可执行文件/绝对 argv 路径或匹配的 `--type=code-sign-clone-cleanup` helper 引用的 `code_sign_clone.*` 候选目录。第三类是在原生锁保护下，每周对默认 `~/.cache/uv` 执行 `uv 0.11.20..=0.20.x cache prune`，包含 uv 自己的缓存执行环境；明确的锁忙碌拒绝会等待下一次 15 分钟观察机会。第四类是按周移除 Apple Silicon 上 Node `26.7.0+`（`v26.x`）默认编译缓存 bucket 中经过格式验证的普通文件，不删除目录，也不接管自定义缓存位置。浏览器 profile、下载、cookie、登录状态、项目 `.venv`、用户成果、其他用户的文件及未接纳的缓存家族仍不纳入。report-only 仅观察，不执行这四类变更。
 
 A timed-out mutation may already have committed: read `service status` before deciding what to do; do not blindly resend it. The installer does not create or update a PATH symlink. Keep the exact CLI path or deliberately update your shell entry when accepting a different generation.
 

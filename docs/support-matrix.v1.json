@@ -27,10 +27,10 @@
       "deterministic_classification": true,
       "automatic_process_eligibility": {
         "bundle_id": "com.google.chrome.for.testing",
-        "exact_versions": [
-          "151.0.7922.34",
-          "152.0.7977.42"
-        ],
+        "version_range": {
+          "minimum_inclusive": "143.0.0.0",
+          "maximum_inclusive": "180.0.0.0"
+        },
         "controller_present": false
       },
       "always_protected": [
@@ -48,13 +48,13 @@
       "deterministic_classification": true,
       "automatic_process_eligibility": {
         "bundle_id": "com.google.chrome.for.testing",
-        "exact_versions": [
-          "151.0.7922.34",
-          "152.0.7977.42"
-        ],
+        "version_range": {
+          "minimum_inclusive": "143.0.0.0",
+          "maximum_inclusive": "180.0.0.0"
+        },
         "controller_present": true,
-        "task_controller_version": "1.63.0-alpha-2026-08-31",
-        "session_owner_controller_version": "1.62.1"
+        "task_controller_version": "1.62.0..=1.80.9999",
+        "session_owner_controller_version": "1.62.0..=1.80.9999"
       },
       "always_protected": [
         "unregistered_or_unverified_controller",
@@ -71,10 +71,10 @@
       "deterministic_classification": true,
       "automatic_process_eligibility": {
         "bundle_id": "com.google.chrome.for.testing",
-        "exact_versions": [
-          "151.0.7922.34",
-          "152.0.7977.42"
-        ],
+        "version_range": {
+          "minimum_inclusive": "143.0.0.0",
+          "maximum_inclusive": "180.0.0.0"
+        },
         "controller_present": false
       },
       "always_protected": [
@@ -108,7 +108,7 @@
       "observation": "exact_current_user_clone_root",
       "automatic_eligibility": "enforce_only_after_two_observations_and_complete_process_reference_proof",
       "size_semantics": "logical_bytes_not_physical_reclaim",
-      "reference_check": "per_candidate_executable_or_absolute_argv_path_and_cleanup_helper_suffix; global_incomplete_or_ambiguous_proof_blocks_all"
+      "reference_check": "per_candidate_executable_or_absolute_argv_path_and_cleanup_helper_suffix; verified_unlinked_unrelated_processes_with_intact_argv_are_permitted; global_incomplete_or_ambiguous_proof_blocks_all"
     }
   ],
   "protocol": {

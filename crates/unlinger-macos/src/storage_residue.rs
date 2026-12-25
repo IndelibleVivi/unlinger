@@ -594,7 +594,7 @@ fn process_gates(
     let Some(snapshot) = snapshot else {
         return vec![ProcessGate::Incomplete; candidates.len()];
     };
-    if !snapshot.proves_complete_classification_coverage() {
+    if !snapshot.proves_classification_or_unlinked_coverage() {
         return vec![ProcessGate::Incomplete; candidates.len()];
     }
     let Ok(canonical_root) = root.canonicalize() else {
@@ -726,14 +726,15 @@ fn missing_bundle_is_accounted_for_by_live_clone_main(
 }
 
 fn may_be_chrome_process(process: &ProcessRecord) -> bool {
-    matches!(
-        process.executable_basename().as_str(),
-        "Google Chrome" | "Google Chrome Helper"
-    ) || process.arguments.as_ref().is_some_and(|arguments| {
-        arguments
-            .iter()
-            .any(|argument| argument == CLONE_CLEANUP_TYPE_ARGUMENT)
-    })
+    let basename = process.executable_basename();
+    basename == "Google Chrome"
+        || basename.starts_with("Google Chrome Helper")
+        || basename == "chrome_crashpad_handler"
+        || process.arguments.as_ref().is_some_and(|arguments| {
+            arguments
+                .iter()
+                .any(|argument| argument == CLONE_CLEANUP_TYPE_ARGUMENT)
+        })
 }
 
 fn valid_clone_name(name: &str) -> bool {
@@ -1657,6 +1658,92 @@ mod tests {
             StorageResidueReferenceCheck::Incomplete
         );
         assert!(!observation.automatic_cleanup_eligible);
+    }
+
+    #[test]
+    fn verified_unlinked_unrelated_processes_do_not_block_clone_cleanup() {
+        let mut unrelated_unlinked = ProcessRecord {
+            identity: ProcessIdentity {
+                pid: 900,
+                started_at_unix_micros: 100,
+                executable_device: None,
+                executable_inode: None,
+            },
+            parent_pid: 1,
+            process_group_id: 900,
+            uid: unsafe { libc::geteuid() },
+            tty_device: None,
+            name: "codex".to_owned(),
+            executable_path: None,
+            executable: ExecutableIdentity::default(),
+            arguments: Some(vec!["codex".to_owned()]),
+            resident_memory_bytes: 1,
+            status: ProcessStatus::Sleeping,
+            runtime: ProcessRuntimeFacts {
+                executable_path_unlinked: true,
+                unlinked_region_identity: Some((1, 900)),
+                ..ProcessRuntimeFacts::default()
+            },
+        };
+        let mut snapshot = complete_snapshot(vec![unrelated_unlinked.clone()]);
+        snapshot.coverage.executable_path_unavailable = 1;
+        snapshot.coverage.executable_path_unlinked = 1;
+        snapshot.coverage.executable_identity_unavailable = 1;
+
+        let temp = TempDirectory::new();
+        let root = clone_root(&temp);
+        let candidate = add_clone(&root, "A1b2C3");
+        let mut cleanup = ChromeCloneCleanup::new();
+        let _ = cleanup.reconcile_root(&root, 1, Some(&snapshot), ChromeCloneCleanupMode::Enforce);
+        let observation =
+            cleanup.reconcile_root(&root, 2, Some(&snapshot), ChromeCloneCleanupMode::Enforce);
+        assert!(!candidate.exists());
+        assert_eq!(observation.status, StorageResidueStatus::Clear);
+
+        // An unlinked unrelated process referencing the clone path in argv still protects it.
+        let temp = TempDirectory::new();
+        let root = clone_root(&temp);
+        let candidate = add_clone(&root, "A1b2C3");
+        unrelated_unlinked.arguments = Some(vec![
+            "codex".to_owned(),
+            candidate.join("payload").to_string_lossy().into_owned(),
+        ]);
+        let mut referencing = complete_snapshot(vec![unrelated_unlinked.clone()]);
+        referencing.coverage.executable_path_unavailable = 1;
+        referencing.coverage.executable_path_unlinked = 1;
+        referencing.coverage.executable_identity_unavailable = 1;
+        assert_cleanup_blocked(
+            &root,
+            &candidate,
+            &referencing,
+            StorageResidueReferenceCheck::Referenced,
+        );
+
+        // Unlinked Chrome-like processes or missing-path processes without mapped vnode proof fail closed.
+        for (name, region_id) in [
+            ("Google Chrome", Some((1, 900))),
+            ("Google Chrome Helper (Renderer)", Some((1, 900))),
+            ("chrome_crashpad_handler", Some((1, 900))),
+            ("codex", None),
+        ] {
+            let temp = TempDirectory::new();
+            let root = clone_root(&temp);
+            let candidate = add_clone(&root, "A1b2C3");
+            let mut blocker = unrelated_unlinked.clone();
+            blocker.name = name.to_owned();
+            blocker.arguments = Some(vec![name.to_owned()]);
+            blocker.runtime.unlinked_region_identity = region_id;
+            let mut blocked = complete_snapshot(vec![blocker]);
+            blocked.coverage.executable_path_unavailable = 1;
+            blocked.coverage.executable_path_unlinked = 1;
+            blocked.coverage.executable_identity_unavailable = 1;
+            assert_cleanup_blocked(
+                &root,
+                &candidate,
+                &blocked,
+                StorageResidueReferenceCheck::Incomplete,
+            );
+        }
     }
 
     #[test]

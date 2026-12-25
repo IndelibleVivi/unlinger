@@ -552,7 +552,7 @@ impl HistoryStore {
     /// Released leases expire only after the minimum retention window and a
     /// complete snapshot that no longer observes their selector or controller.
     fn prune_session_owner_leases(&self, snapshot: &Snapshot) -> Result<(), StoreError> {
-        if !snapshot.proves_complete_exact_identity_coverage() {
+        if !snapshot.proves_exact_or_unlinked_identity_coverage() {
             return Ok(());
         }
         let cutoff = snapshot

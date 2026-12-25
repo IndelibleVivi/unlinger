@@ -15,21 +15,21 @@ Unlinger 在 macOS 上维护自动化工作留下的资源：经过验证的浏�
 
 ## 现在能做什么
 
-- **自动维护 uv 缓存。** 源码支持 `uv 0.11.20 cache prune`，维护默认 `~/.cache/uv`，包括 uv 自己的可重建缓存执行环境。原生锁保护正在运行的 uv 工作；忙碌时延后 15 分钟，健康 enforce 模式按周维护，进程巡检独立继续。App 和 CLI 展示独立状态与持久结果。参考安装已包含此能力，[当前状态](docs/current-state.md) 记录有限的实机证据与尚未验证的可靠性边界；维护本身不升级 uv、不接管自定义缓存位置、不清理项目 `.venv` 或用户成果。
-- **自动维护默认 Node 编译缓存。** 源码准入 Apple Silicon 上的 Node `26.7.0`，仅处理当前用户 Darwin 默认临时位置中精确版本/V8-tag bucket 内的缓存。健康 enforce 模式按周维护，无需逐任务登记。Unlinger 验证 Node 文件格式和冻结的文件身份，先写入 PREPARED，再移除符合条件的普通文件；目录、自定义位置、未知内容、项目文件和用户成果保持保护。安全的原生临时文件保留，已验证的最终文件独立维护；新发布的最终文件会使冻结计划延后。Pause 会取消精确 attempt，即使马上 Resume 也不续上旧动作。App 和 CLI 单独展示 Node 结果，以 Unlinger 的文件计数和逻辑大小估算记账，不并入 uv 或浏览器成绩。参考安装已包含此能力。[缓存安全说明](docs/SAFETY.md#node-compile-cache-exception) 记录并发边界，[当前状态](docs/current-state.md) 记录安装与真实自动清理结果。
+- **自动维护 uv 缓存。** 源码支持 `uv 0.11.20..=0.20.x cache prune`，维护默认 `~/.cache/uv`，包括 uv 自己的可重建缓存执行环境。原生锁保护正在运行的 uv 工作；忙碌时延后 15 分钟，健康 enforce 模式按周维护，进程巡检独立继续。App 和 CLI 展示独立状态与持久结果。参考安装已包含此能力，[当前状态](docs/current-state.md) 记录有限的实机证据与尚未验证的可靠性边界；维护本身不升级 uv、不接管自定义缓存位置、不清理项目 `.venv` 或用户成果。
+- **自动维护默认 Node 编译缓存。** 源码准入 Apple Silicon 上的 Node `26.7.0+`（`v26.x`），仅处理当前用户 Darwin 默认临时位置中精确版本/V8-tag bucket 内的缓存。健康 enforce 模式按周维护，无需逐任务登记。Unlinger 验证 Node 文件格式和冻结的文件身份，先写入 PREPARED，再移除符合条件的普通文件；目录、自定义位置、未知内容、项目文件和用户成果保持保护。安全的原生临时文件保留，已验证的最终文件独立维护；新发布的最终文件会使冻结计划延后。Pause 会取消精确 attempt，即使马上 Resume 也不续上旧动作。App 和 CLI 单独展示 Node 结果，以 Unlinger 的文件计数和逻辑大小估算记账，不并入 uv 或浏览器成绩。参考安装已包含此能力。[缓存安全说明](docs/SAFETY.md#node-compile-cache-exception) 记录并发边界，[当前状态](docs/current-state.md) 记录安装与真实自动清理结果。
 - **看见自动维护何时停止。** daemon 仍能连接但报告 terminal Failed 时，Home 持续提示，菜单栏图标变红，不依赖 OS 通知权限。暂停、仅观察和断连保留各自含义。
 - **看见遗留会话及其原因。** 原生进程快照、版本兼容性、保护原因和脱敏的本地历史。
 - **跟踪一个命令的浏览器生命周期。** `unlinger task run -- COMMAND` 注册实际 command owner；兼容的 Playwright CLI 会话在任务结束后进入候选判断。任务结束本身不授权清理。
-- **准确解释普通 Playwright 为什么受保护。** 源码能识别已评估的 `playwright-core` `1.62.1` daemon 形态；如果宿主没有提供精确生命周期证据，App 会明确说明并保留会话不动。Operator schema v1 与 `unlinger session` 已提供 adapter primitive，但目前还没有 Codex adapter 自动驱动它。
+- **准确解释普通 Playwright 为什么受保护。** 源码能识别已评估的 `playwright-core` `1.62.0..=1.80.9999` daemon 形态（含预发布版本）；如果宿主没有提供精确生命周期证据，App 会明确说明并保留会话不动。Operator schema v1 与 `unlinger session` 已提供 adapter primitive，但目前还没有 Codex adapter 自动驱动它。
 - **看见真实清理成果。** 完成后的 receipt 结合已送达信号的耐久记录，决定清理会话数、进程数和估算内存。未发送信号就结束的会话单独显示为“已结束，未介入”。重复观察会合并，不会计成清理成绩。
 - **观察并安全清理一个精确的磁盘残留家族。** 展示 Chrome code-sign clone 数量及文件逻辑大小。源码 daemon 在默认 report-only 模式下保持不动；有效 enforce 模式会逐个判断精确候选，只移除连续两次观察未变、且没有 executable、绝对 argv 或匹配 cleanup-helper 引用的候选。正在被使用的一份 clone 会继续受保护，但不会阻塞同组中已经稳定且无人引用的旧 clone。运行在候选目录外的普通 Chrome 及 Chrome Helper 也不会阻止 stale clone 清理。当前源码会把每次尝试持久记录为不含路径的结果与汇总计数；中断的尝试会报告 delivery-unknown，而不会根据之后更小的计数反推成功，源码 App 也会展示这份结果。profile、浏览器数据和 runtime artifact 不属于这条路径。参考安装已包含这套持久结果 authority；较早 generation 已有一个有边界的实机结果：普通 Chrome 全程保持开启，八份稳定旧 clone 被移除，正在使用的一份继续受保护。这不是 multi-day 证据，逻辑字节也不等于保证释放的 APFS 物理空间。
 
 | 范围 | 当前边界 |
 | --- | --- |
 | 平台 | macOS 14+；Apple silicon 已验证，Intel/universal 未验证 |
-| 浏览器 | Chrome for Testing 精确版本 `151.0.7922.34` 或 `152.0.7977.42` |
-| 命令生命周期接入 | `playwright-core` `1.63.0-alpha-2026-08-31` 中的 Playwright CLI，完整继承 Unlinger 发出的 session |
-| 可选现有会话接入 | 普通 `playwright-core` `1.62.1`，且必须有精确 host owner lease；源码 primitive 与测试已存在，自动 host adapter 与 field evidence 尚无 |
+| 浏览器 | Chrome for Testing 与无包 `chrome-headless-shell`，范围 `143.0.0.0..=180.0.0.0` |
+| 命令生命周期接入 | `playwright-core` `1.62.0..=1.80.9999`（含预发布版本）中的 Playwright CLI，完整继承 Unlinger 发出的 session |
+| 可选现有会话接入 | 普通 `playwright-core` `1.62.0..=1.80.9999`（含预发布版本），且必须有精确 host owner lease；源码 primitive 与测试已存在，自动 host adapter 与 field evidence 尚无 |
 | 其他可识别家族 | agent-browser、Puppeteer；自动清理仅考虑无 controller 且通过所有条件的进程树，这两个家族尚无受控实机清理证据 |
 | 始终保护 | 普通 Chrome、有界面/手动或附着的会话、标准/共享/持久 profile、未验证的 controller、身份不完整的进程 |
 

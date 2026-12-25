@@ -1146,13 +1146,14 @@ fn doctor(socket: &std::path::Path, arguments: DoctorArgs) -> Result<(), Box<dyn
         );
         if let Some(coverage) = &report.coverage {
             println!(
-                "coverage: {}/{} inspected; {} unreadable; {} argv unavailable; {} executable paths unavailable; {} paths missing without errno; {} mapped executable vnodes unavailable",
+                "coverage: {}/{} inspected; {} unreadable; {} argv unavailable; {} executable paths unavailable; {} paths missing without errno; {} unlinked executable paths; {} mapped executable vnodes unavailable",
                 coverage.inspected_processes,
                 coverage.listed_processes,
                 coverage.unreadable_processes,
                 coverage.arguments_unavailable,
                 coverage.executable_path_unavailable,
                 coverage.executable_path_missing_without_errno,
+                coverage.executable_path_unlinked,
                 coverage.executable_vnode_unavailable,
             );
         }

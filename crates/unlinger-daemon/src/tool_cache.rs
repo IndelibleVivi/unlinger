@@ -73,10 +73,31 @@ impl CacheDiscoveryError {
     }
 }
 
-/// Exact producer version this adapter has been verified against. A mismatch is
-/// `Unsupported`, never a silent best-effort run: the native removal semantics,
-/// the human summary, and the containment assumptions are version-specific.
-const EXPECTED_UV_VERSION: &str = "0.11.20";
+/// Supported producer version range for native `uv cache prune`.
+/// Keeps the public cache-lock and output-contract checks intact while avoiding
+/// breakage across routine Homebrew patch/minor updates.
+const MIN_UV_VERSION: (u64, u64) = (11, 20);
+const MAX_UV_MINOR_VERSION: u64 = 20;
+
+pub(crate) fn is_supported_uv_version(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Ok(major), Ok(minor), Ok(patch)) = (
+        major.parse::<u64>(),
+        minor.parse::<u64>(),
+        patch.parse::<u64>(),
+    ) else {
+        return false;
+    };
+    major == 0
+        && minor <= MAX_UV_MINOR_VERSION
+        && (minor, patch) >= MIN_UV_VERSION
+        && [major.to_string(), minor.to_string(), patch.to_string()].join(".") == version
+}
 
 /// Fixed installation prefixes. No PATH is consulted; only these exact absolute
 /// roots are probed for a real `uv` binary.
@@ -1369,7 +1390,7 @@ fn discover_producer(
             ProducerQuery::Output(version) => {
                 if ProducerBinding::capture(&uv_real).ok().as_ref() != Some(&binding) {
                     transient_reason = Some("producer binding changed during query");
-                } else if version == EXPECTED_UV_VERSION {
+                } else if is_supported_uv_version(&version) {
                     return Ok((uv_real, binding));
                 } else {
                     unsupported = true;

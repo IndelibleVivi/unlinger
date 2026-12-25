@@ -98,6 +98,14 @@ pub struct ProcessRuntimeFacts {
     pub unix_socket_fingerprints: Vec<String>,
     pub connected_named_unix_socket_fingerprints: Vec<String>,
     pub playwright_cli: Option<PlaywrightCliRuntime>,
+    /// True when `proc_pidpath` explicitly returned `(0, ENOENT)` for a live
+    /// process (typically an auto-updated app or CLI whose old image was
+    /// unlinked from disk while still executing).
+    pub executable_path_unlinked: bool,
+    /// `(device, inode)` of the process's mapped regular executable vnode when
+    /// `executable_path_unlinked` is true and the kernel reports `vst_nlink == 0`.
+    /// Never populates `ProcessIdentity` and never authorizes `signal_exact`.
+    pub unlinked_region_identity: Option<(u64, u64)>,
 }
 
 impl ProcessRecord {
@@ -125,6 +133,18 @@ impl ProcessRecord {
             && self.identity.executable_device.is_some()
             && self.identity.executable_inode.is_some()
     }
+
+    /// True only when a missing executable path was kernel-proved unlinked
+    /// (`proc_pidpath` returned `ENOENT` and the mapped regular vnode has
+    /// `vst_nlink == 0`) with a non-zero birth timestamp. This never qualifies
+    /// a process for `signal_exact`.
+    #[must_use]
+    pub fn has_verified_unlinked_executable(&self) -> bool {
+        self.executable_path.is_none()
+            && self.runtime.executable_path_unlinked
+            && self.runtime.unlinked_region_identity.is_some()
+            && self.identity.started_at_unix_micros > 0
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -138,6 +158,8 @@ pub struct SnapshotCoverage {
     pub executable_path_unavailable: usize,
     #[serde(default)]
     pub executable_path_missing_without_errno: usize,
+    #[serde(default)]
+    pub executable_path_unlinked: usize,
     #[serde(default)]
     pub executable_vnode_unavailable: usize,
     pub descriptor_facts_unavailable: usize,
@@ -177,6 +199,37 @@ impl Snapshot {
                 process.identity.started_at_unix_micros > 0
                     && process.identity.executable_device.is_some()
                     && process.identity.executable_inode.is_some()
+            })
+    }
+
+    /// Like [`Self::proves_complete_exact_identity_coverage`], except processes
+    /// whose executable was kernel-proved unlinked (`ENOENT` + regular mapped
+    /// vnode with `vst_nlink == 0`) are accounted for rather than poisoning
+    /// unrelated absence/retirement checks.
+    #[must_use]
+    pub fn proves_exact_or_unlinked_identity_coverage(&self) -> bool {
+        self.coverage.listed_processes == self.coverage.inspected_processes
+            && self.coverage.unreadable_processes == 0
+            && self.processes.len() == self.coverage.inspected_processes
+            && self.processes.iter().all(|process| {
+                process.identity.started_at_unix_micros > 0
+                    && ((process.identity.executable_device.is_some()
+                        && process.identity.executable_inode.is_some())
+                        || process.has_verified_unlinked_executable())
+            })
+    }
+
+    /// Like [`Self::proves_complete_classification_coverage`], except processes
+    /// whose executable was kernel-proved unlinked and whose `arguments` are
+    /// intact do not block unrelated clone-reference checks or overview clear
+    /// status.
+    #[must_use]
+    pub fn proves_classification_or_unlinked_coverage(&self) -> bool {
+        self.proves_exact_or_unlinked_identity_coverage()
+            && self.coverage.arguments_unavailable == 0
+            && self.processes.iter().all(|process| {
+                process.has_complete_classification_facts()
+                    || (process.has_verified_unlinked_executable() && process.arguments.is_some())
             })
     }
 }

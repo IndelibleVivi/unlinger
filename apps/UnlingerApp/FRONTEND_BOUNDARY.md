@@ -24,9 +24,10 @@ overview，以及 pause/resume/named retry/exact protect/unprotect。所有 acti
 capabilities，并在 commit 前由同一 backend policy 重新授权。缺失 capability 时 fail
 closed，不从 stage、score、reason string 或 session presence 自行猜补。
 
-Automatic process admission 只允许精确 CfT `151.0.7922.34` 或 `152.0.7977.42`，且所有
-hard gates 成立；controller-bearing sessions 还须满足 task/optional owner lifetime。
-Playwright pack `0.6.0`、其他 packs `0.4.0`；runtime-artifact admission 仍关闭。UI 不得从
+Automatic process admission 允许 `com.google.chrome.for.testing`（`.app` Chrome for Testing
+或无包 `chrome-headless-shell`）在 `143.0.0.0..=180.0.0.0` 范围内且所有 hard gates 成立；
+controller-bearing sessions 还须满足 `1.62.0..=1.80.9999` 与 task/optional owner lifetime。
+Playwright pack `0.7.0`、其他 packs `0.5.0`；runtime-artifact admission 仍关闭。UI 不得从
 settlement、residue observation 或历史 DAP evidence 推断当前会删 artifact。Unknown/
 mixed/wrong versions、不明 controller ownership、headed/attached、standard/shared
 profile 与 incomplete identity 保持 protected；没有 manual kill 绕过入口。

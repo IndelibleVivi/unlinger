@@ -443,6 +443,9 @@ mod platform {
         if observation.executable_path_missing_without_errno {
             coverage.executable_path_missing_without_errno += 1;
         }
+        if process.runtime.executable_path_unlinked {
+            coverage.executable_path_unlinked += 1;
+        }
         if !process.executable.is_complete() {
             coverage.executable_identity_unavailable += 1;
             if process.executable_path.is_some() {
@@ -458,6 +461,7 @@ mod platform {
     enum ExecutablePathObservation {
         Returned(String),
         MissingWithoutErrno,
+        Unlinked,
         Failed,
         InvalidEncoding,
     }
@@ -466,12 +470,19 @@ mod platform {
         fn path(&self) -> Option<&str> {
             match self {
                 Self::Returned(path) => Some(path),
-                Self::MissingWithoutErrno | Self::Failed | Self::InvalidEncoding => None,
+                Self::MissingWithoutErrno
+                | Self::Unlinked
+                | Self::Failed
+                | Self::InvalidEncoding => None,
             }
         }
 
         fn missing_without_errno(&self) -> bool {
             matches!(self, Self::MissingWithoutErrno)
+        }
+
+        fn is_unlinked(&self) -> bool {
+            matches!(self, Self::Unlinked)
         }
     }
 
@@ -487,6 +498,8 @@ mod platform {
         if returned == 0 {
             return if errno == 0 {
                 ExecutablePathObservation::MissingWithoutErrno
+            } else if errno == libc::ENOENT {
+                ExecutablePathObservation::Unlinked
             } else {
                 ExecutablePathObservation::Failed
             };
@@ -701,6 +714,33 @@ mod platform {
         identity_from_mapped_region(&region, expected_path)
     }
 
+    fn unlinked_mapped_region_identity(pid: libc::c_int) -> Option<(u64, u64)> {
+        let mut region = unsafe { std::mem::zeroed::<ProcRegionWithPathInfo>() };
+        let buffer_size = libc::c_int::try_from(size_of::<ProcRegionWithPathInfo>()).ok()?;
+        let returned = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                PROC_PIDREGIONPATHINFO,
+                0,
+                (&raw mut region).cast::<c_void>(),
+                buffer_size,
+            )
+        };
+        if returned != buffer_size {
+            return None;
+        }
+        let vnode = &region.vnode.vip_vi;
+        let stat = &vnode.vi_stat;
+        if vnode.vi_type != VNODE_TYPE_REGULAR
+            || stat.vst_nlink != 0
+            || stat.vst_size < 0
+            || stat.vst_ino == 0
+        {
+            return None;
+        }
+        Some((u64::from(stat.vst_dev), stat.vst_ino))
+    }
+
     fn read_process(pid: u32, argmax: usize) -> Result<ProcessObservation, ()> {
         let pid_i32 = i32::try_from(pid).map_err(|_| ())?;
         let info = pidinfo::<TaskAllInfo>(pid_i32, 0).map_err(|_| ())?;
@@ -734,9 +774,14 @@ mod platform {
         runtime.playwright_cli = arguments.as_deref().and_then(|arguments| {
             crate::cli_sessions::collect(arguments, &runtime.unix_socket_fingerprints)
         });
+        runtime.executable_path_unlinked = path_observation.is_unlinked();
+        runtime.unlinked_region_identity = runtime
+            .executable_path_unlinked
+            .then(|| unlinked_mapped_region_identity(pid_i32))
+            .flatten();
         runtime.app_bundle = path
             .as_deref()
-            .and_then(|path| crate::version::collect_app_bundle_version(Path::new(path)));
+            .and_then(|path| crate::version::collect_browser_version(Path::new(path), &executable));
         runtime.crashpad_bundle = path
             .as_deref()
             .filter(|path| path.ends_with("/chrome_crashpad_handler"))
@@ -1292,6 +1337,10 @@ mod platform {
             );
             assert_eq!(
                 classify_executable_path(0, libc::ENOENT, b""),
+                ExecutablePathObservation::Unlinked
+            );
+            assert_eq!(
+                classify_executable_path(0, libc::EACCES, b""),
                 ExecutablePathObservation::Failed
             );
             assert_eq!(
@@ -1508,6 +1557,11 @@ mod platform {
             );
             if current.executable_path.is_none() {
                 assert!(!current.executable.is_complete());
+                assert!(current.runtime.executable_path_unlinked);
+                assert_eq!(
+                    current.runtime.unlinked_region_identity,
+                    Some((metadata.dev(), metadata.ino()))
+                );
                 assert_eq!(
                     MacosRuntime::new().signal_exact(&original.identity, CleanupSignal::Term),
                     SignalDisposition::IdentityMismatch,

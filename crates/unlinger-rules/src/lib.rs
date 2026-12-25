@@ -154,9 +154,9 @@ impl SignaturePack {
         .into_iter()
         .flatten()
         {
-            if controller_version.trim().is_empty() {
+            if !valid_controller_version_spec(controller_version) {
                 return Err(RuleError::InvalidPack(format!(
-                    "{} contains an empty controller version",
+                    "{} contains an invalid controller version spec",
                     self.id
                 )));
             }
@@ -464,13 +464,79 @@ fn ordinary_cli_session(controller: &ProcessRecord) -> bool {
         .is_some_and(|cli| unlinger_core::task_id_from_session(&cli.session_name).is_none())
 }
 
+fn parse_strict_semver_triple(value: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = value.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let parse = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u64>().ok())
+            .flatten()
+    };
+    Some((parse(major)?, parse(minor)?, parse(patch)?))
+}
+
+fn valid_controller_version_spec(spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return false;
+    }
+    if let Some((min_str, max_str)) = spec.split_once("..=") {
+        if max_str.contains("..=") {
+            return false;
+        }
+        let (Some(min), Some(max)) = (
+            parse_strict_semver_triple(min_str),
+            parse_strict_semver_triple(max_str),
+        ) else {
+            return false;
+        };
+        return min <= max;
+    }
+    true
+}
+
+fn controller_version_matches(policy_spec: &str, observed: &str) -> bool {
+    if let Some((min_str, max_str)) = policy_spec.split_once("..=") {
+        let (Some(min), Some(max)) = (
+            parse_strict_semver_triple(min_str),
+            parse_strict_semver_triple(max_str),
+        ) else {
+            return false;
+        };
+        let core = match observed.split_once('-') {
+            Some((prefix, prerelease)) => {
+                if prerelease.is_empty()
+                    || !prerelease
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+                {
+                    return false;
+                }
+                prefix
+            }
+            None => observed,
+        };
+        let Some(parsed) = parse_strict_semver_triple(core) else {
+            return false;
+        };
+        return min <= parsed && parsed <= max;
+    }
+    policy_spec == observed
+}
+
 fn ordinary_controller_version_supported(pack: &SignaturePack, controller: &ProcessRecord) -> bool {
     controller
         .runtime
         .playwright_cli
         .as_ref()
         .is_some_and(|cli| {
-            pack.session_owner_controller_version.as_deref() == Some(cli.version.as_str())
+            pack.session_owner_controller_version
+                .as_deref()
+                .is_some_and(|spec| controller_version_matches(spec, &cli.version))
         })
 }
 
@@ -1403,7 +1469,11 @@ impl Analyzer {
         pack: &SignaturePack,
     ) -> Option<&unlinger_core::TaskControllerBinding> {
         let cli = process.runtime.playwright_cli.as_ref()?;
-        if pack.task_controller_version.as_deref() != Some(cli.version.as_str()) {
+        if !pack
+            .task_controller_version
+            .as_deref()
+            .is_some_and(|spec| controller_version_matches(spec, &cli.version))
+        {
             return None;
         }
         let task_id = unlinger_core::task_id_from_session(&cli.session_name)?;
@@ -1431,7 +1501,11 @@ impl Analyzer {
         if unlinger_core::task_id_from_session(&cli.session_name).is_some() {
             return None;
         }
-        if pack.session_owner_controller_version.as_deref() != Some(cli.version.as_str()) {
+        if !pack
+            .session_owner_controller_version
+            .as_deref()
+            .is_some_and(|spec| controller_version_matches(spec, &cli.version))
+        {
             return None;
         }
         let selector_fingerprint = cli.selector_fingerprint.as_deref()?;
@@ -1528,6 +1602,19 @@ impl Analyzer {
                 // These helpers detach by design and exit with their browser.
                 // This exception only avoids counting them as active work; it
                 // never adds them to a cleanup plan or signal target set.
+                return false;
+            }
+            if process.executable_basename() == "chrome-headless-shell"
+                && (args_contain(process, "--type=crashpad-handler")
+                    || args_contain(process, "--monitor-self-annotation=ptype=crashpad-handler"))
+                && process.runtime.app_bundle.as_ref().is_some_and(|bundle| {
+                    bundle.bundle_id == "com.google.chrome.for.testing"
+                        && graph.processes().any(|browser| {
+                            session_members.contains(&browser.pid())
+                                && browser.runtime.app_bundle.as_ref() == Some(bundle)
+                        })
+                })
+            {
                 return false;
             }
             carries_selector(process)
@@ -1895,6 +1982,27 @@ fn has_plausible_unjoined_recorder(
     })
 }
 
+fn is_controller_runtime_executable(basename: &str) -> bool {
+    matches!(
+        basename,
+        "node"
+            | "nodejs"
+            | "bun"
+            | "deno"
+            | "tsx"
+            | "npx"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "uv"
+            | "uvx"
+            | "python"
+            | "python3"
+    ) || basename
+        .strip_prefix("python3.")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 fn matches_controller(process: &ProcessRecord, pack: &SignaturePack) -> bool {
     let basename = process.executable_basename().to_ascii_lowercase();
     if matches_recorder(process, pack)
@@ -1907,13 +2015,11 @@ fn matches_controller(process: &ProcessRecord, pack: &SignaturePack) -> bool {
     {
         return false;
     }
-    let executable = process
-        .executable_path
-        .as_deref()
-        .unwrap_or(&process.name)
-        .to_ascii_lowercase();
-    if contains_any(&executable, &pack.controller_markers) {
+    if contains_any(&basename, &pack.controller_markers) {
         return true;
+    }
+    if !is_controller_runtime_executable(&basename) {
+        return false;
     }
     process.arguments.as_ref().is_some_and(|arguments| {
         arguments
@@ -2157,9 +2263,16 @@ mod tests {
 
     #[derive(Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
+    struct VersionRangeEligibility {
+        minimum_inclusive: String,
+        maximum_inclusive: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct ProcessEligibility {
         bundle_id: String,
-        exact_versions: Vec<String>,
+        version_range: VersionRangeEligibility,
         controller_present: bool,
         #[serde(default)]
         task_controller_version: Option<String>,
@@ -2392,13 +2505,13 @@ mod tests {
             pack.schema_version == 2
                 && pack.version
                     == if pack.id == "playwright" {
-                        "0.6.0"
+                        "0.7.0"
                     } else {
-                        "0.4.0"
+                        "0.5.0"
                     }
                 && pack.graceful_strategy == GracefulStrategy::OsTermOnly
                 && pack.recorder_executable_basenames == ["ffmpeg"]
-                && matches!(pack.version_policy, VersionPolicy::ExactAllowlist { .. })
+                && matches!(pack.version_policy, VersionPolicy::BoundedRange { .. })
         }));
         assert!(
             rules
@@ -2474,17 +2587,28 @@ mod tests {
                 } else {
                     "controller_bearing"
                 }));
-            let VersionPolicy::ExactAllowlist {
+            let VersionPolicy::BoundedRange {
                 bundle_id,
-                versions,
+                minimum_inclusive,
+                maximum_inclusive,
             } = &pack.version_policy
             else {
-                panic!("{} must retain exact version admission", pack.id);
+                panic!("{} must retain bounded range version admission", pack.id);
             };
             assert_eq!(family.automatic_process_eligibility.bundle_id, *bundle_id);
             assert_eq!(
-                family.automatic_process_eligibility.exact_versions,
-                *versions
+                family
+                    .automatic_process_eligibility
+                    .version_range
+                    .minimum_inclusive,
+                *minimum_inclusive
+            );
+            assert_eq!(
+                family
+                    .automatic_process_eligibility
+                    .version_range
+                    .maximum_inclusive,
+                *maximum_inclusive
             );
             assert_eq!(family.controlled_field_verified, family.id == "playwright");
         }
@@ -2513,7 +2637,7 @@ mod tests {
         assert_eq!(residue.size_semantics, "logical_bytes_not_physical_reclaim");
         assert_eq!(
             residue.reference_check,
-            "per_candidate_executable_or_absolute_argv_path_and_cleanup_helper_suffix; global_incomplete_or_ambiguous_proof_blocks_all"
+            "per_candidate_executable_or_absolute_argv_path_and_cleanup_helper_suffix; verified_unlinked_unrelated_processes_with_intact_argv_are_permitted; global_incomplete_or_ambiguous_proof_blocks_all"
         );
 
         assert_eq!(matrix.protocol.source_app_schema, 5);
@@ -2531,7 +2655,7 @@ mod tests {
         assert_eq!(pack.schema_version, 2);
         assert!(matches!(
             pack.version_policy,
-            VersionPolicy::ExactAllowlist { .. }
+            VersionPolicy::BoundedRange { .. }
         ));
 
         pack.version_policy = VersionPolicy::BoundedRange {
@@ -2587,44 +2711,48 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_exact_field_observed_browser_versions_are_supported() {
+    fn bounded_browser_version_range_admits_in_range_and_protects_out_of_range() {
         let case = corpus_case("abandoned Playwright browser without controller");
         let analyzer = analyzer();
         let exact = snapshot(&case.processes, 120_000);
-        let exact_report = analyzer
-            .observe(&exact)
-            .expect("observe exact version")
-            .into_iter()
-            .find(|report| report.signature_pack == "playwright")
-            .expect("Playwright report");
-        assert_eq!(exact_report.state, IncidentState::Cooling);
-        assert!(exact_report.evidence.iter().any(|item| {
-            item.id == "version.browser_exact_allowlist"
-                && item.family == EvidenceFamily::AutomationProvenance
-        }));
-
-        let mut current_exact = exact.clone();
-        current_exact
-            .processes
-            .iter_mut()
-            .find(|process| process.pid() == 300)
-            .expect("current exact browser root")
-            .runtime
-            .app_bundle
-            .as_mut()
-            .expect("current exact bundle fact")
-            .short_version = "152.0.7977.42".to_owned();
-        let current_report = analyzer
-            .observe(&current_exact)
-            .expect("observe current exact version")
-            .into_iter()
-            .find(|report| report.signature_pack == "playwright")
-            .expect("current Playwright report");
-        assert_eq!(current_report.state, IncidentState::Cooling);
-        assert_eq!(
-            current_report.browser_compatibility.decision,
-            BrowserCompatibilityDecision::Automatic
-        );
+        for supported_version in [
+            "143.0.7499.4",
+            "151.0.7922.34",
+            "152.0.7977.42",
+            "153.0.8010.12",
+            "180.0.0.0",
+        ] {
+            let mut candidate = exact.clone();
+            candidate
+                .processes
+                .iter_mut()
+                .find(|process| process.pid() == 300)
+                .expect("browser root")
+                .runtime
+                .app_bundle
+                .as_mut()
+                .expect("bundle fact")
+                .short_version = supported_version.to_owned();
+            let report = analyzer
+                .observe(&candidate)
+                .expect("observe supported version")
+                .into_iter()
+                .find(|report| report.signature_pack == "playwright")
+                .expect("Playwright report");
+            assert_eq!(report.state, IncidentState::Cooling, "{supported_version}");
+            assert_eq!(
+                report.browser_compatibility.decision,
+                BrowserCompatibilityDecision::Automatic,
+                "{supported_version}"
+            );
+            assert!(
+                report.evidence.iter().any(|item| {
+                    item.id == "version.browser_bounded_range"
+                        && item.family == EvidenceFamily::AutomationProvenance
+                }),
+                "{supported_version}"
+            );
+        }
 
         for (label, mutation, expected_evidence) in [
             ("missing", None, "protection.browser_version_missing"),
@@ -2637,18 +2765,18 @@ mod tests {
                 "protection.browser_product_unsupported",
             ),
             (
-                "wrong-version",
+                "below-range",
                 Some(AppBundleVersion {
                     bundle_id: "com.google.chrome.for.testing".to_owned(),
-                    short_version: "151.0.7922.35".to_owned(),
+                    short_version: "142.0.9999.99".to_owned(),
                 }),
                 "protection.browser_version_unsupported",
             ),
             (
-                "nearest-current-version",
+                "above-range",
                 Some(AppBundleVersion {
                     bundle_id: "com.google.chrome.for.testing".to_owned(),
-                    short_version: "152.0.7977.43".to_owned(),
+                    short_version: "180.0.0.1".to_owned(),
                 }),
                 "protection.browser_version_unsupported",
             ),
@@ -2713,7 +2841,7 @@ mod tests {
         assert_eq!(playwright.product, BrowserProduct::ChromeForTesting);
         assert_eq!(
             playwright.admitted_versions,
-            vec!["151.0.7922.34".to_owned(), "152.0.7977.42".to_owned(),]
+            vec!["143.0.0.0..=180.0.0.0".to_owned()]
         );
         assert_eq!(
             playwright.automatic_action_level,
@@ -2845,7 +2973,7 @@ mod tests {
             .app_bundle
             .as_mut()
             .expect("bundle fact")
-            .short_version = "151.0.7922.35".to_owned();
+            .short_version = "180.0.0.1".to_owned();
         assert_eq!(
             exact_analyzer.revalidate(&changed, &plan, RevalidationPhase::BeforeSignal),
             Revalidation {
@@ -3317,7 +3445,7 @@ mod tests {
                         .playwright_cli
                         .as_mut()
                         .unwrap()
-                        .version = "1.64.0".to_owned()
+                        .version = "1.81.0".to_owned()
                 }
                 "identity" => altered.processes[0].identity.started_at_unix_micros += 1,
                 "visibility" => altered.processes[1].runtime.task_session_facts_complete = false,
@@ -3529,16 +3657,22 @@ mod tests {
     #[test]
     fn unsupported_ordinary_controller_version_stays_protected_even_with_exact_lease() {
         let registry_namespace = "0521184cff085302";
+        // Pre-release version inside the admitted controller range is supported with a valid lease.
         let controller = playwright_controller(925, 1, 925);
         let browser = cft_browser(
             926,
             925,
             925,
-            "--user-data-dir=/private/tmp/playwright_chromiumdev_profile-unsupported-owner",
+            "--user-data-dir=/private/tmp/playwright_chromiumdev_profile-prerelease-owner",
         );
-        let mut snap = snapshot(&[controller, browser], 120_000);
-        ordinary_cli_session(&mut snap, "default", registry_namespace, "1.64.0");
-        let report = Analyzer::new(
+        let mut supported_snap = snapshot(&[controller, browser], 120_000);
+        ordinary_cli_session(
+            &mut supported_snap,
+            "default",
+            registry_namespace,
+            "1.67.0-alpha-2026-12-17",
+        );
+        let supported_report = Analyzer::new(
             RuleSet::embedded().unwrap(),
             AnalyzerContext {
                 session_owners: vec![unlinger_core::SessionOwnerBinding {
@@ -3548,27 +3682,121 @@ mod tests {
                         "default",
                     ),
                     session_name: "default".to_owned(),
-                    controller: snap.processes[0].identity.clone(),
-                    controller_version: "1.64.0".to_owned(),
+                    controller: supported_snap.processes[0].identity.clone(),
+                    controller_version: "1.67.0-alpha-2026-12-17".to_owned(),
                     released: true,
                 }],
                 ..AnalyzerContext::default()
             },
         )
-        .observe(&snap)
+        .observe(&supported_snap)
         .unwrap()
         .remove(0);
+        assert_eq!(supported_report.state, IncidentState::Cooling);
 
-        assert_eq!(report.state, IncidentState::Protected);
+        for unsupported_version in ["1.61.9", "1.81.0", "2.0.0"] {
+            let controller = playwright_controller(925, 1, 925);
+            let browser = cft_browser(
+                926,
+                925,
+                925,
+                "--user-data-dir=/private/tmp/playwright_chromiumdev_profile-unsupported-owner",
+            );
+            let mut snap = snapshot(&[controller, browser], 120_000);
+            ordinary_cli_session(
+                &mut snap,
+                "default",
+                registry_namespace,
+                unsupported_version,
+            );
+            let report = Analyzer::new(
+                RuleSet::embedded().unwrap(),
+                AnalyzerContext {
+                    session_owners: vec![unlinger_core::SessionOwnerBinding {
+                        lease_id: "fedcba9876543210fedcba9876543210".to_owned(),
+                        selector_fingerprint: unlinger_core::ordinary_selector_fingerprint(
+                            registry_namespace,
+                            "default",
+                        ),
+                        session_name: "default".to_owned(),
+                        controller: snap.processes[0].identity.clone(),
+                        controller_version: unsupported_version.to_owned(),
+                        released: true,
+                    }],
+                    ..AnalyzerContext::default()
+                },
+            )
+            .observe(&snap)
+            .unwrap()
+            .remove(0);
+
+            assert_eq!(
+                report.state,
+                IncidentState::Protected,
+                "{unsupported_version}"
+            );
+            assert!(
+                report
+                    .evidence
+                    .iter()
+                    .any(|item| item.id == "protection.controller_version_unverified"),
+                "{unsupported_version}"
+            );
+            assert_eq!(
+                report.browser_compatibility.reason_id.as_deref(),
+                Some("protection.controller_version_unverified"),
+                "{unsupported_version}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_runtime_tools_mentioning_framework_paths_are_not_controllers() {
+        let tools = [
+            fixture_process(
+                950,
+                1,
+                950,
+                1_000_000,
+                "zsh",
+                "/bin/zsh",
+                &["zsh", "-c", "ls /synthetic/ms-playwright"],
+            ),
+            fixture_process(
+                951,
+                1,
+                951,
+                1_000_000,
+                "rg",
+                "/opt/homebrew/bin/rg",
+                &["rg", "playwright", "rules/"],
+            ),
+            fixture_process(
+                952,
+                1,
+                952,
+                1_000_000,
+                "du",
+                "/usr/bin/du",
+                &["du", "-sh", "/synthetic/ms-playwright/daemon"],
+            ),
+            fixture_process(
+                953,
+                1,
+                953,
+                1_000_000,
+                "osascript",
+                "/usr/bin/osascript",
+                &["osascript", "-e", "return \"playwright\""],
+            ),
+        ];
+        let snap = snapshot(&tools, 120_000);
+        let reports = analyzer()
+            .observe(&snap)
+            .expect("observe non-runtime tools");
         assert!(
-            report
-                .evidence
-                .iter()
-                .any(|item| item.id == "protection.controller_version_unverified")
-        );
-        assert_eq!(
-            report.browser_compatibility.reason_id.as_deref(),
-            Some("protection.controller_version_unverified")
+            reports.is_empty(),
+            "unexpected controller matches: {reports:?}"
         );
     }
 
@@ -3675,7 +3903,7 @@ mod tests {
             .app_bundle
             .as_mut()
             .expect("bundle fact")
-            .short_version = "151.0.7922.35".to_owned();
+            .short_version = "180.0.0.1".to_owned();
         let report = analyzer()
             .observe(&snapshot(&[controller, first, second], 120_000))
             .expect("observe mixed versions")

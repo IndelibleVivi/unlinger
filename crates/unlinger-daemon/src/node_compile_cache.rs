@@ -20,6 +20,21 @@ use std::time::{Duration, Instant};
 use unlinger_protocol::{ToolCacheAvailability, ToolCacheKind, ToolCacheOutcome};
 
 pub const SUPPORTED_NODE_VERSION: &str = "v26.7.0";
+const MIN_NODE_26_VERSION: (u64, u64) = (7, 0);
+
+pub(crate) fn is_supported_node_version(version: &str) -> bool {
+    let Some(rest) = version.strip_prefix("v26.") else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let (Some(minor), Some(patch), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(minor), Ok(patch)) = (minor.parse::<u64>(), patch.parse::<u64>()) else {
+        return false;
+    };
+    (minor, patch) >= MIN_NODE_26_VERSION && format!("v26.{minor}.{patch}") == version
+}
 const ROOT_NAME: &CStr = c"node-compile-cache";
 const MAGIC: u32 = 0x8adf_dbb2;
 const MAX_ENTRIES: usize = 65_536;
@@ -37,7 +52,7 @@ struct ProducerInfo {
 
 impl ProducerInfo {
     fn bucket(&self) -> Option<CString> {
-        (self.version == SUPPORTED_NODE_VERSION
+        (is_supported_node_version(&self.version)
             && self.arch == std::env::consts::ARCH.replace("aarch64", "arm64")
             && hex_name(self.tag.as_bytes())
             && self.uid == unsafe { libc::geteuid() })

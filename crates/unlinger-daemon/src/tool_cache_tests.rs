@@ -34,7 +34,7 @@ fn native_uv() -> PathBuf {
     let binary = required_path("UNLINGER_UV_BINARY");
     assert!(matches!(
         super::producer_version(&binary, &|| false, Duration::from_secs(10)),
-        super::ProducerQuery::Output(ref version) if version == "0.11.20"
+        super::ProducerQuery::Output(ref version) if super::is_supported_uv_version(version)
     ));
     binary
 }
@@ -223,13 +223,43 @@ fn producer_discovery_distinguishes_supported_unsupported_absent_and_transient()
         .is_ok()
     );
 
-    fs::write(&producer, "#!/bin/sh\nprintf 'uv 0.11.19\\n'\n").unwrap();
-    let unsupported = discover_producer(&[bin], &|| false, Duration::from_secs(2)).unwrap_err();
-    assert_eq!(
-        unsupported.availability(),
-        ToolCacheAvailability::Unsupported
-    );
-    assert_eq!(unsupported.reason(), "producer version is unsupported");
+    for supported in ["0.11.21", "0.12.0", "0.20.9"] {
+        fs::write(
+            &producer,
+            format!("#!/bin/sh\nprintf 'uv {supported}\\n'\n"),
+        )
+        .unwrap();
+        assert!(
+            discover_producer(
+                std::slice::from_ref(&bin),
+                &|| false,
+                Duration::from_secs(2)
+            )
+            .is_ok(),
+            "expected uv {supported} to be supported"
+        );
+    }
+
+    for unsupported_version in ["0.11.19", "0.21.0", "1.0.0"] {
+        fs::write(
+            &producer,
+            format!("#!/bin/sh\nprintf 'uv {unsupported_version}\\n'\n"),
+        )
+        .unwrap();
+        let unsupported = discover_producer(
+            std::slice::from_ref(&bin),
+            &|| false,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(
+            unsupported.availability(),
+            ToolCacheAvailability::Unsupported,
+            "expected uv {unsupported_version} to be unsupported"
+        );
+        assert_eq!(unsupported.reason(), "producer version is unsupported");
+    }
+    let _ = bin;
 
     let missing = root.root.join("missing");
     let absent = discover_producer(

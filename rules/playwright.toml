@@ -1,20 +1,21 @@
 schema_version = 2
 id = "playwright"
-version = "0.6.0"
-supported_versions = "Chrome for Testing 151.0.7922.34 and 152.0.7977.42 only; task-owned Playwright CLI 1.63.0-alpha-2026-08-31; host-owned ordinary Playwright CLI 1.62.1; other controllers remain observational"
-task_controller_version = "1.63.0-alpha-2026-08-31"
-session_owner_controller_version = "1.62.1"
+version = "0.7.0"
+supported_versions = "Chrome for Testing and chrome-headless-shell 143.0.0.0..=180.0.0.0; task-owned and host-owned Playwright CLI 1.62.0..=1.80.9999; other controllers remain observational"
+task_controller_version = "1.62.0..=1.80.9999"
+session_owner_controller_version = "1.62.0..=1.80.9999"
 graceful_strategy = "os_term_only"
 controller_markers = ["playwright", "@playwright/mcp", "playwright-mcp"]
 framework_markers = ["playwright", "@playwright/mcp", "ms-playwright"]
 ephemeral_profile_markers = ["playwright_chromiumdev_profile", "playwright-artifacts", "ms-playwright"]
-browser_executable_markers = ["chrome for testing", "chromium", "google chrome"]
+browser_executable_markers = ["chrome-headless-shell", "chrome for testing", "chromium", "google chrome"]
 recorder_executable_basenames = ["ffmpeg"]
 
 [version_policy]
-mode = "exact_allowlist"
+mode = "bounded_range"
 bundle_id = "com.google.chrome.for.testing"
-versions = ["151.0.7922.34", "152.0.7977.42"]
+minimum_inclusive = "143.0.0.0"
+maximum_inclusive = "180.0.0.0"
 
 [artifact_policy]
 devtools_active_port = false

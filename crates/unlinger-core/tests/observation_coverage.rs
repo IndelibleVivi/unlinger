@@ -94,5 +94,42 @@ fn coverage_categories_are_additive_without_strengthening_or_weakening_proofs() 
     .expect("missing additive counters default to zero");
     assert_eq!(fixture.executable_path_unavailable, 0);
     assert_eq!(fixture.executable_path_missing_without_errno, 0);
+    assert_eq!(fixture.executable_path_unlinked, 0);
     assert_eq!(fixture.executable_vnode_unavailable, 0);
+}
+
+#[test]
+fn verified_unlinked_executables_satisfy_only_the_unlinked_aware_coverage_proofs() {
+    let mut unlinked = snapshot();
+    unlinked.processes[0].executable_path = None;
+    unlinked.processes[0].executable = ExecutableIdentity::default();
+    unlinked.processes[0].identity.executable_device = None;
+    unlinked.processes[0].identity.executable_inode = None;
+    unlinked.processes[0].runtime.executable_path_unlinked = true;
+    unlinked.processes[0].runtime.unlinked_region_identity = Some((7, 99));
+    unlinked.coverage.executable_path_unavailable = 1;
+    unlinked.coverage.executable_path_unlinked = 1;
+    unlinked.coverage.executable_identity_unavailable = 1;
+
+    // Strict signaling/target proofs remain unchanged.
+    assert!(!unlinked.proves_complete_exact_identity_coverage());
+    assert!(!unlinked.proves_complete_classification_coverage());
+    // Unlinked-aware proofs accept kernel-proved unlinked executables with intact argv.
+    assert!(unlinked.processes[0].has_verified_unlinked_executable());
+    assert!(unlinked.proves_exact_or_unlinked_identity_coverage());
+    assert!(unlinked.proves_classification_or_unlinked_coverage());
+
+    // Missing argv fails classification coverage while leaving identity coverage intact.
+    let mut missing_args = unlinked.clone();
+    missing_args.processes[0].arguments = None;
+    missing_args.coverage.arguments_unavailable = 1;
+    assert!(missing_args.proves_exact_or_unlinked_identity_coverage());
+    assert!(!missing_args.proves_classification_or_unlinked_coverage());
+
+    // Missing mapped vnode proof fails both unlinked-aware proofs closed.
+    let mut unproved = unlinked;
+    unproved.processes[0].runtime.unlinked_region_identity = None;
+    assert!(!unproved.processes[0].has_verified_unlinked_executable());
+    assert!(!unproved.proves_exact_or_unlinked_identity_coverage());
+    assert!(!unproved.proves_classification_or_unlinked_coverage());
 }

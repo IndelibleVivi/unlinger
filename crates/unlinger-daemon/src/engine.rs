@@ -526,7 +526,7 @@ impl<R: CleanupRuntime + Send + 'static> ReconciliationEngine<R> {
             .map(ObservedIncidentIdentity::from)
             .collect::<Vec<_>>();
         let live_identity_fingerprints = exact_live_identity_fingerprints(&latest_snapshot);
-        let absence_proven = latest_snapshot.proves_complete_exact_identity_coverage();
+        let absence_proven = latest_snapshot.proves_exact_or_unlinked_identity_coverage();
         let exact_absence_retention_millis = duration_millis(self.config.exact_absence_retention)?;
         self.control.store().reconcile_retry_blocks(
             &observed_identities,
@@ -557,7 +557,7 @@ impl<R: CleanupRuntime + Send + 'static> ReconciliationEngine<R> {
             cycle_token,
             observed_at_unix_millis,
             incidents.clone(),
-            latest_snapshot.proves_complete_classification_coverage(),
+            latest_snapshot.proves_classification_or_unlinked_coverage(),
         )?;
 
         let status = self.control.status_at(now_unix_millis)?;
@@ -879,12 +879,27 @@ fn exact_live_identity_fingerprints(snapshot: &Snapshot) -> BTreeSet<String> {
     snapshot
         .processes
         .iter()
-        .filter(|process| {
-            process.identity.started_at_unix_micros > 0
-                && process.identity.executable_device.is_some()
+        .filter_map(|process| {
+            if process.identity.started_at_unix_micros == 0 {
+                return None;
+            }
+            if process.identity.executable_device.is_some()
                 && process.identity.executable_inode.is_some()
+            {
+                return Some(fingerprint_process_identity(&process.identity));
+            }
+            if process.has_verified_unlinked_executable()
+                && let Some((device, inode)) = process.runtime.unlinked_region_identity
+            {
+                return Some(fingerprint_process_identity(&ProcessIdentity {
+                    pid: process.pid(),
+                    started_at_unix_micros: process.identity.started_at_unix_micros,
+                    executable_device: Some(device),
+                    executable_inode: Some(inode),
+                }));
+            }
+            None
         })
-        .map(|process| fingerprint_process_identity(&process.identity))
         .collect()
 }
 

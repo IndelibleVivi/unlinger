@@ -563,10 +563,10 @@ Each supported runtime has a versioned signature pack that parameterizes one sha
 
 Version 0.1 ships rules inside the signed binary. Remote executable rule updates are out of scope. Later data-only updates must be signed and auditable.
 
-Automatic-cleanup admission remains narrower than recognized families: Chrome for Testing with bundle identifier `com.google.chrome.for.testing` at exact version `151.0.7922.34` or `152.0.7977.42`, plus every ordinary hard gate. Source Playwright pack `0.6.0` contains two disjoint exact controller lanes:
+Automatic-cleanup admission remains narrower than recognized families: Chrome for Testing and bare `chrome-headless-shell` with product identifier `com.google.chrome.for.testing` in bounded range `143.0.0.0..=180.0.0.0`, plus every ordinary hard gate. Source Playwright pack `0.7.0` admits bounded controller range `1.62.0..=1.80.9999` (including pre-release tags) across its two disjoint lanes:
 
-- task-owned `playwright-core` `1.63.0-alpha-2026-08-31`, with a daemon-issued session, native package/registry/socket verification and a durably released actual command owner; and
-- host-owned ordinary `playwright-core` `1.62.1`, retaining the host's existing session name and binding a path-free registry namespace, exact live owner, exact controller identity and immutable owner release.
+- task-owned `playwright-core` `1.62.0..=1.80.9999`, with a daemon-issued session, native package/registry/socket verification and a durably released actual command owner; and
+- host-owned ordinary `playwright-core` `1.62.0..=1.80.9999`, retaining the host's existing session name and binding a path-free registry namespace, exact live owner, exact controller identity and immutable owner release.
 
 The optional host lane exists for runtimes whose detached controller has no observable distinction between “the task ended” and “a live task may call again.” It is adapter evidence, not a required user wrapper: an adapter may declare and release it, while an absent, mismatched, active, unsupported-version or incomplete lease leaves that controller protected. Controllerless exact orphan handling remains independent of host integration. Neither lane bypasses client visibility, profile, browser-version, age, cooling, identity, mode, journaling or revival gates. [TASKS.md](TASKS.md) defines command-owned semantics; [IPC.md](IPC.md) defines the optional host primitive. Release supplies ownership evidence, never signal or cleanup-success authority. The App's terminal receipt/impact projection remains the result authority. Installed activation remains separately recorded in [current-state.md](current-state.md).
 

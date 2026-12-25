@@ -301,6 +301,67 @@
           }
         }
       ]
+    },
+    {
+      "name": "abandoned Playwright chrome-headless-shell without controller",
+      "expected_state": "CONFIRMED",
+      "expected_pack": "playwright",
+      "second_observation": true,
+      "processes": [
+        {
+          "pid": 800,
+          "ppid": 1,
+          "pgid": 800,
+          "start": 8000000,
+          "name": "chrome-headless-shell",
+          "exe": "/synthetic/ms-playwright/chromium_headless_shell-1243/chrome-headless-shell-mac-arm64/chrome-headless-shell",
+          "args": [
+            "chrome-headless-shell",
+            "--headless",
+            "--remote-debugging-pipe",
+            "--user-data-dir=/var/folders/synthetic/playwright_chromiumdev_profile-shell"
+          ],
+          "app_bundle": {
+            "bundle_id": "com.google.chrome.for.testing",
+            "short_version": "153.0.8010.12"
+          }
+        },
+        {
+          "pid": 801,
+          "ppid": 800,
+          "pgid": 800,
+          "start": 8000100,
+          "name": "chrome-headless-shell",
+          "exe": "/synthetic/ms-playwright/chromium_headless_shell-1243/chrome-headless-shell-mac-arm64/chrome-headless-shell",
+          "args": ["chrome-headless-shell", "--type=renderer"]
+        }
+      ]
+    },
+    {
+      "name": "persistent Playwright chrome-headless-shell remains protected",
+      "expected_state": "PROTECTED",
+      "expected_pack": "playwright",
+      "second_observation": true,
+      "processes": [
+        {
+          "pid": 810,
+          "ppid": 1,
+          "pgid": 810,
+          "start": 8100000,
+          "name": "chrome-headless-shell",
+          "exe": "/synthetic/ms-playwright/chromium_headless_shell-1243/chrome-headless-shell-mac-arm64/chrome-headless-shell",
+          "args": [
+            "chrome-headless-shell",
+            "--headless",
+            "--remote-debugging-pipe",
+            "--user-data-dir=/Users/example/Library/Application Support/Playwright/persistent"
+          ],
+          "app_bundle": {
+            "bundle_id": "com.google.chrome.for.testing",
+            "short_version": "153.0.8010.12"
+          }
+        }
+      ]
     }
   ]
 }

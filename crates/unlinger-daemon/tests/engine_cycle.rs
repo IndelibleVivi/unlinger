@@ -1689,3 +1689,154 @@ fn shutdown_and_drop_cancel_and_join_worker_before_releasing_engine() {
         );
     }
 }
+
+#[test]
+fn retry_block_absence_retires_across_verified_unlinked_unrelated_processes_only() {
+    fn unrelated_unlinked_snapshot(
+        observed_at_unix_millis: u64,
+        region_id: Option<(u64, u64)>,
+    ) -> Snapshot {
+        Snapshot {
+            observed_at_unix_millis: test_wall(observed_at_unix_millis),
+            current_uid: 501,
+            processes: vec![ProcessRecord {
+                identity: ProcessIdentity {
+                    pid: 901,
+                    started_at_unix_micros: (TEST_WALL_BASE_MILLIS - 120_000) * 1_000,
+                    executable_device: None,
+                    executable_inode: None,
+                },
+                parent_pid: 1,
+                process_group_id: 901,
+                uid: 501,
+                tty_device: None,
+                name: "codex".to_owned(),
+                executable_path: None,
+                executable: ExecutableIdentity::default(),
+                arguments: Some(vec!["codex".to_owned()]),
+                resident_memory_bytes: 1,
+                status: ProcessStatus::Sleeping,
+                runtime: unlinger_core::ProcessRuntimeFacts {
+                    executable_path_unlinked: true,
+                    unlinked_region_identity: region_id,
+                    ..Default::default()
+                },
+            }],
+            coverage: SnapshotCoverage {
+                listed_processes: 1,
+                inspected_processes: 1,
+                executable_path_unavailable: 1,
+                executable_path_unlinked: 1,
+                executable_identity_unavailable: 1,
+                ..SnapshotCoverage::default()
+            },
+        }
+    }
+
+    fn unlinked_blocked_root_snapshot(observed_at_unix_millis: u64) -> Snapshot {
+        let mut snap = abandoned_snapshot(observed_at_unix_millis);
+        let root = &mut snap.processes[0];
+        let device = root.identity.executable_device.take().unwrap();
+        let inode = root.identity.executable_inode.take().unwrap();
+        root.executable_path = None;
+        root.executable = ExecutableIdentity::default();
+        root.runtime.executable_path_unlinked = true;
+        root.runtime.unlinked_region_identity = Some((device, inode));
+        snap.coverage.executable_path_unavailable = 1;
+        snap.coverage.executable_path_unlinked = 1;
+        snap.coverage.executable_identity_unavailable = 1;
+        snap
+    }
+
+    let retention = 1_000;
+    let runtime = FakeRuntime::with_snapshots(vec![
+        abandoned_snapshot(1_000),
+        abandoned_snapshot(1_015),
+        // Cycle 2: blocked root stays alive with an unlinked binary -> must NOT start absence timer.
+        unlinked_blocked_root_snapshot(3_000),
+        // Cycle 3: unrelated verified-unlinked process -> starts absence timer.
+        unrelated_unlinked_snapshot(4_000, Some((9, 901))),
+        // Cycle 4: missing-path process without mapped vnode proof -> clears absence timer.
+        unrelated_unlinked_snapshot(4_500, None),
+        // Cycle 5: verified-unlinked unrelated process restarts absence timer.
+        unrelated_unlinked_snapshot(5_000, Some((9, 901))),
+        // Cycle 6: past retention window -> retires the retry block.
+        unrelated_unlinked_snapshot(6_000, Some((9, 901))),
+    ]);
+    let (mut engine, control, _database) = engine(DaemonMode::ReportOnly, runtime);
+    engine.config_mut().exact_absence_retention = Duration::from_millis(retention);
+
+    // Seed a real FAILED attempt + retry block via the normal control/store API.
+    let first = engine.run_cycle_at(1_015).expect("initial confirm cycle");
+    let report = &first.incidents[0];
+    let attempt = control
+        .store()
+        .begin_cleanup_attempt(2_000, report, "epoch-test")
+        .expect("begin failed attempt");
+    let receipt = CleanupReceipt {
+        incident_id: report.incident_id.clone(),
+        state: IncidentState::Failed,
+        reason_id: Some("revalidation.relevant_facts_incomplete".to_owned()),
+        actions: Vec::new(),
+        artifact_actions: Vec::new(),
+        survivor_pids: Vec::new(),
+        revival_checks_completed: 0,
+        resources: CleanupResources::default(),
+    };
+    control
+        .store()
+        .complete_cleanup_attempt(&attempt, 2_000, &receipt)
+        .expect("complete failed attempt");
+    assert!(
+        control
+            .store()
+            .cleanup_blocked(&report.incident_id)
+            .unwrap()
+    );
+
+    // Blocked root still alive (unlinked) -> absence_since stays None.
+    engine.run_cycle_at(3_000).expect("unlinked root cycle");
+    let blocked = control
+        .store()
+        .attention_projection(10)
+        .unwrap()
+        .blocked_cleanups;
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].exact_absence_since_unix_millis, None);
+
+    // Unrelated verified-unlinked process starts the absence clock.
+    engine.run_cycle_at(4_000).expect("verified unlinked cycle");
+    let blocked = control
+        .store()
+        .attention_projection(10)
+        .unwrap()
+        .blocked_cleanups;
+    assert_eq!(blocked[0].exact_absence_since_unix_millis, Some(4_000));
+
+    // Unproved missing-path process resets the absence clock.
+    engine.run_cycle_at(4_500).expect("unproved cycle");
+    let blocked = control
+        .store()
+        .attention_projection(10)
+        .unwrap()
+        .blocked_cleanups;
+    assert_eq!(blocked[0].exact_absence_since_unix_millis, None);
+
+    // Verified-unlinked process starts and finishes retirement across retention.
+    engine.run_cycle_at(5_000).expect("restart absence cycle");
+    let blocked = control
+        .store()
+        .attention_projection(10)
+        .unwrap()
+        .blocked_cleanups;
+    assert_eq!(blocked[0].exact_absence_since_unix_millis, Some(5_000));
+
+    engine.run_cycle_at(6_000).expect("retire cycle");
+    assert!(
+        !control
+            .store()
+            .cleanup_blocked(&report.incident_id)
+            .unwrap(),
+        "retry block should retire once retention elapses with only verified-unlinked unrelated processes"
+    );
+}
