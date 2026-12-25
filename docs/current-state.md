@@ -1,6 +1,76 @@
 # Current state
 
-**Updated:** 2026-11-14. **Programme:** 0.1. **Reader posture:** experimental developer source preview; not a signed/notarized App release or multi-day reliability claim.
+**Updated:** 2026-12-26. **Programme:** 0.1. **Reader posture:** experimental developer source preview; not a signed/notarized App release or multi-day reliability claim.
+
+## Unlinked-binary unblock, late-2026 browser/toolchain ranges, and generation 60 (2026-12-26)
+
+**Current installation:** accepted **generation 60**, built from
+[`05dafa0`](https://github.com/IndelibleVivi/unlinger/commit/05dafa0)
+(following Wave 1 + Wave 2 source commit
+[`b8abdb0`](https://github.com/IndelibleVivi/unlinger/commit/b8abdb0)).
+SQLite v14, frontend schema v5, operator v1, and `devtools_active_port = false`
+are unchanged. Transactional upgrades ran from startup-volume staged CLI copies
+with zero blind retries: `56 -> 57` (`7 + restart + 7` pass) -> rollback to `56`
+-> `58` (`7 + restart + 7` pass) -> `accept-candidate` -> `enforce`; after
+live readback caught an unconditional `chrome_crashpad_handler` check in
+`may_be_chrome_process` (ordinary open Google Chrome's bare crashpad helper has
+`app_bundle: None`), `05dafa0` narrowed that guard to `executable_path.is_none()`
+with a regression test and completed `58 -> 59` (`7 + restart + 7` pass) ->
+rollback to `58` -> `60` (`7 + restart + 7` pass) -> `accept-candidate` ->
+`enforce`.
+
+**Source & test verification:** `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, full workspace tests
+with `RUST_TEST_THREADS=2` (with unrelated harness fd 9 closed via `exec 9>&-`
+for `task_run`), `cargo test -p unlinger-macos` (77+1+1+5 after `05dafa0`),
+`swift test --package-path apps/UnlingerApp` (131 tests / 19 suites),
+`test_demo_window.py` (2/2), `test_verify_bundle.py` (11/11), `bundle.sh`,
+`cargo build --release --workspace`, and isolated two-pass `pre-v0.1-smoke.sh`
+(`7 + restart + 7` + uv/Node observation-only) all passed. Source
+`doctor --source-only --json` reported `495/495` inspected with all 11
+missing-path processes classified as `executable_path_unlinked: 11`
+(`executable_path_missing_without_errno: 0`, `executable_vnode_unavailable: 0`,
+`unreadable_processes: 0`). Source `scan --dry-run --json` reported
+`incidents: []`, clearing the earlier `zsh`/`rg`/`du`/`osascript` false
+controller matches.
+
+**What changed:**
+- Wave 1 distinguishes kernel-proved unlinked executables (`proc_pidpath`
+  returning `(0, ENOENT)` plus `PROC_PIDREGIONPATHINFO(0)` regular vnode with
+  `vst_nlink == 0`) via transient `ProcessRuntimeFacts` fields
+  (`executable_path_unlinked`, `unlinked_region_identity`) and additive
+  `SnapshotCoverage.executable_path_unlinked`. `signal_exact` continues to
+  refuse deleted executables (`executable_path = None`, `executable = default`),
+  while unrelated verified-unlinked processes with intact `arguments` no longer
+  block Chrome `code_sign_clone` reference checks, 14-day absence retirement,
+  or `overview.phase = clear`.
+- Wave 2 adds cached bounded Mach-O `__TEXT,__cstring` version extraction for
+  bare `chrome-headless-shell` binaries (cross-checking
+  `"Google Chrome for Testing\0<ver>\0"` against `"Chrome/<ver>\0"` and binding
+  to the process's `(dev, ino)`), enables `"chrome-headless-shell"` across
+  `playwright@0.7.0`, `agent-browser@0.5.0`, and `puppeteer@0.5.0`, tightens
+  `matches_controller` to basename-only plus known runtime executables, exempts
+  detached `chrome-headless-shell` crashpad helpers from active-work blocking,
+  and widens validated version ranges to `143.0.0.0..=180.0.0.0` (browser),
+  `1.62.0..=1.80.9999` (Playwright CLI, including pre-release tags),
+  `0.11.20..=0.20.x` (`uv` cache prune), and `v26.7.0+` (`v26.x` Node compile
+  cache).
+
+**Live generation 60 state:** healthy, quiescent `ready_enforce`,
+`problem_count: 0`, `support_revision: rules:agent-browser@0.5.0|playwright@0.7.0|puppeteer@0.5.0`,
+both `uv_cache_maintenance` and `node_compile_cache_maintenance` reporting
+`available` and `automatic_maintenance_eligible: true`. Generation 58 proved
+live `absence_since_ms` advancement (`1798226951789`) on the 42-day-old dead
+generation-54 controlled-test failure block `inc-886d5c4c032198c0`, which was
+then explicitly retired with `unlinger retry inc-886d5c4c032198c0 --json`.
+Current `browser status --json` reads `phase: "clear"` and
+`attention.total_count: 0`. The 9 existing Chrome `code_sign_clone` candidates
+(`17,262,762,007` logical bytes; verified zero live references outside Python
+inspection) still display generation 58's pre-fix observation timestamp
+(`1798226949741`) until the next 15-minute storage tick; generation 60 will
+record `complete_no_references` on its first post-fix observation and sweep them
+after the second stable observation (~30 minutes total). No new real browser
+process reclaim or clone-deletion receipt is claimed yet for generation 60.
 
 ## Retention repair and verified enforce restoration (2026-11-14)
 

@@ -42,7 +42,9 @@ Host-native adapter 仍是值得继续的增强：宿主必须在 controller 创
 强制依赖，也不伪装成已实现的 Codex integration。DAP、pnpm/npm 及未接纳 families
 保持既有边界，不能为追求覆盖绕过已发现的反例。
 
-**当前安装与验收边界（2026-11-14）：** 52 因14天历史清理删除仍被 retry block
+**当前安装与验收边界（2026-12-26）：** 已从 `b8abdb0` + `05dafa0` 升级至 **accepted generation 60**（`ReadyEnforce`，`problem_count: 0`，SQLite v14 / frontend v5 / operator v1 / `devtools_active_port = false` 不变）。Wave 1 用内核证实的 `executable_path_unlinked`（`ENOENT` + 映射 vnode `vst_nlink == 0`）解开全局覆盖率自锁，同时保留 `signal_exact` 对已删除可执行文件的拒绝，并修复普通 Chrome 在线时裸 `chrome_crashpad_handler`（`app_bundle: None`）误触发 `may_be_chrome_process` 的实机边界；Wave 2 接纳无包 `chrome-headless-shell`（Mach-O `__TEXT,__cstring` 双重交叉校验）、收紧 `matches_controller` 消除 `zsh`/`rg`/`du`/`osascript` 误报，并把浏览器（`143.0.0.0..=180.0.0.0`）、Playwright CLI（`1.62.0..=1.80.9999`）、`uv`（`0.11.20..=0.20.x`）与 Node（`v26.7.0+`）从单点补丁号改为带校验的范围准入。已完成 `57 -> 56 -> 58` 与 `59 -> 58 -> 60` 两次完整事务回滚/重装与 `7 + restart + 7` 检查；Gen 58 已实机验证 `inc-886d5c4c032198c0` 的 `absence_since_ms` 推进，随后经 `unlinger retry` 清除 42 天陈年告警，`browser status` 回到 `phase: "clear"` / `attention: 0`。9 个 Chrome 克隆（17.26 GB）将在后续两次 15 分钟存储巡检中自动清理；精确状态以 [current-state](current-state.md) 为准。
+
+**历史安装与验收边界（2026-11-14）：** 52 因14天历史清理删除仍被 retry block
 引用的终态事件，于11月8日进入 Failed；SQLite结构完整性检查正常。已保全证据，
 owner明确批准仅释放旧受控测试的block，并将验证后的52作为report-only过渡点。
 一次operator retry之后，旧实例仍Failed；事务重启恢复fresh52，socket与App检查通过后，
