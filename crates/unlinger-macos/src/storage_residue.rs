@@ -729,7 +729,7 @@ fn may_be_chrome_process(process: &ProcessRecord) -> bool {
     let basename = process.executable_basename();
     basename == "Google Chrome"
         || basename.starts_with("Google Chrome Helper")
-        || basename == "chrome_crashpad_handler"
+        || (process.executable_path.is_none() && basename == "chrome_crashpad_handler")
         || process.arguments.as_ref().is_some_and(|arguments| {
             arguments
                 .iter()
@@ -1685,7 +1685,34 @@ mod tests {
                 ..ProcessRuntimeFacts::default()
             },
         };
-        let mut snapshot = complete_snapshot(vec![unrelated_unlinked.clone()]);
+        let live_chrome_crashpad = ProcessRecord {
+            identity: ProcessIdentity {
+                pid: 901,
+                started_at_unix_micros: 101,
+                executable_device: Some(1),
+                executable_inode: Some(901),
+            },
+            parent_pid: 1,
+            process_group_id: 901,
+            uid: unsafe { libc::geteuid() },
+            tty_device: None,
+            name: "chrome_crashpad_handler".to_owned(),
+            executable_path: Some(
+                "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/159.0.8154.113/Helpers/chrome_crashpad_handler".to_owned(),
+            ),
+            executable: ExecutableIdentity {
+                device: Some(1),
+                inode: Some(901),
+                size: Some(1024),
+                modified_unix_nanos: Some(1),
+            },
+            arguments: Some(vec!["chrome_crashpad_handler".to_owned()]),
+            resident_memory_bytes: 1,
+            status: ProcessStatus::Sleeping,
+            runtime: ProcessRuntimeFacts::default(),
+        };
+        let mut snapshot =
+            complete_snapshot(vec![unrelated_unlinked.clone(), live_chrome_crashpad]);
         snapshot.coverage.executable_path_unavailable = 1;
         snapshot.coverage.executable_path_unlinked = 1;
         snapshot.coverage.executable_identity_unavailable = 1;
