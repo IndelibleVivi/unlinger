@@ -2,6 +2,67 @@
 
 **Updated:** 2026-12-26. **Programme:** 0.1. **Reader posture:** experimental developer source preview; not a signed/notarized App release or multi-day reliability claim.
 
+## Storage/cache concurrency fix, generation pruning, and generation 62 (2026-12-26)
+
+**Current installation:** accepted **generation 62**, built from
+[`5f3e1f9`](https://github.com/IndelibleVivi/unlinger/commit/5f3e1f9).
+SQLite v14, frontend schema v5, operator v1, and `devtools_active_port = false`
+are unchanged. Transactional upgrade completed from a startup-volume staged CLI
+copy: `60 -> 61` (`7 + restart + 7` pass) -> rollback to `60` (exact generation
+60 CLI verified healthy, quiescent `ready_report_only`) -> `62`
+(`7 + restart + 7` pass) -> `accept-candidate` -> `enforce` (`problem_count: 0`).
+Acceptance atomically updated the existing managed `~/.local/bin/unlinger`
+symlink to generation `62`.
+
+**What changed:**
+- Overnight generation 60 observation confirmed Wave 1 resolved Chrome
+  `code_sign_clone` reference classification (`reference_check: "referenced"`),
+  and scheduled `uv` (0 entries) plus Node compile-cache (`2,078` files,
+  `20,066,312` validated logical bytes) maintenance ran cleanly. However, the
+  8 stable unreferenced clones remained blocked by
+  `storage_residue.cleanup_lifecycle_blocked` because `StorageWorker` raced
+  the main loop's concurrent `scan_in_progress` flag (and sibling
+  `cache_activity`) inside `storage_cleanup_gate_open`.
+- `crates/unlinger-daemon/src/ipc.rs` now separates shared lifecycle checks
+  (`enforce_maintenance_lifecycle_open` / `report_only_maintenance_lifecycle_open`)
+  from per-lane exclusivity (`storage_activity` vs `cache_activity`) while
+  preserving `has_unattributed_cleanup_flag()` fail-close behavior, full
+  operator quiescence (`cleanup_in_progress` / `scan_in_progress`), and sticky
+  Pause cancellation across both lanes. `public_ipc.rs` uses
+  `tool_cache_overview_lifecycle_open` so `uv` and Node overview eligibility no
+  longer flickers on routine 60s scans or storage sweeps.
+- `crates/unlinger-cli/src/service.rs` and `main.rs` add
+  `unlinger service prune-generations [--keep <2..=64>] [--json]` (default `3`),
+  refusing while any transaction lease or rollback database backup exists or
+  when the managed service is unhealthy. `finalize_accepted_lease` and
+  `prune_generations` atomically sync an existing managed
+  `~/.local/bin/unlinger` symlink pointing into `generations/`.
+
+**Source & live verification:** `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, workspace tests (`472`
+passed, `16` opt-in ignored with `RUST_TEST_THREADS=2` and stray harness fd 9
+closed for `task_run`), `cargo build --release --workspace`, source
+`doctor --source-only --json` (`473/473` inspected, `10`
+`executable_path_unlinked`, `0` missing-without-errno, `0` vnode-unavailable),
+`scan --dry-run --json` (`incidents: []`), `swift test` (`131` tests / `19`
+suites), `13` Python verifier/demo tests, `bundle.sh`, and isolated two-pass
+`pre-v0.1-smoke.sh` (`7 + restart + 7`) all passed. Live
+`unlinger service prune-generations --keep 3 --json` removed `59` retired
+generations and `31` failed-generation snapshots (`814,327,602` logical bytes;
+`generations/` `670M -> 36M`, `failed-generations/` `121M -> 416K`, root free
+space `3.9Gi -> 4.6Gi`), keeping `[60, 61, 62]`. The rebuilt `Unlinger.app`
+bundle replaced the prior November-14 installed App after strict `codesign` and
+`verify_bundle.py` checks and launched cleanly against generation 62.
+
+**Pending ambient observation:** generation 62 is healthy, quiescent
+`ready_enforce`, `phase: "clear"`, `attention: 0`, with `uv` and Node
+maintenance refreshed and eligible. At the post-restart readback,
+`storage_residue` still held generation 60's timestamp (`1798262790323`, ~9
+minutes earlier); the next two 15-minute storage ticks will record observation
+1 without `cleanup_lifecycle_blocked` and then sweep the 8 unreferenced Chrome
+clones on observation 2. No new generation-62 clone-deletion or browser-process
+reclaim receipt is claimed yet.
+
 ## Unlinked-binary unblock, late-2026 browser/toolchain ranges, and generation 60 (2026-12-26)
 
 **Current installation:** accepted **generation 60**, built from
