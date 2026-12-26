@@ -54,14 +54,22 @@ space `3.9Gi -> 4.6Gi`), keeping `[60, 61, 62]`. The rebuilt `Unlinger.app`
 bundle replaced the prior November-14 installed App after strict `codesign` and
 `verify_bundle.py` checks and launched cleanly against generation 62.
 
-**Pending ambient observation:** generation 62 is healthy, quiescent
-`ready_enforce`, `phase: "clear"`, `attention: 0`, with `uv` and Node
-maintenance refreshed and eligible. At the post-restart readback,
-`storage_residue` still held generation 60's timestamp (`1798262790323`, ~9
-minutes earlier); the next two 15-minute storage ticks will record observation
-1 without `cleanup_lifecycle_blocked` and then sweep the 8 unreferenced Chrome
-clones on observation 2. No new generation-62 clone-deletion or browser-process
-reclaim receipt is claimed yet.
+**Verified ambient clone cleanup (4h20m check):** at `1798264610280`
+(`2026-12-26 13:56:50 +08:00`, ~21 minutes after generation 62 entered
+`ready_enforce`), `storage_cleanup_result` completed an automatic partial sweep:
+`9 -> 1` candidates (`17,262,762,007 -> 1,575,835,626` logical bytes), removing
+`8` stable unreferenced Chrome `code_sign_clone` directories while retaining
+and protecting the `1` candidate actively referenced by open Google Chrome
+(`reference_check: "referenced"`, `automatic_cleanup_eligible: false`). Startup
+volume `/` free space rose from `4.6Gi` (`72%`) to `10Gi` (`54%`). After
+`04:19:54` continuous uptime, generation 62 (`PID 64598`) remains healthy,
+quiescent `ready_enforce`, `phase: "clear"`, `attention: 0`, `problem_count: 0`,
+holding `7,536 KiB` RSS (`UnlingerApp` `PID 64814` at `13,792 KiB` RSS), with
+`uv` and `Node` cache maintenance both `available` and eligible, zero new
+entries in `~/Library/Logs/Unlinger/unlingerd.log` since `13:35:32` boot, and
+the latest observation row in history still predating generation 62
+(`event_id: 32533`, `1798195846864`, zero new false-positive observations). No
+new ambient browser-process reclaim receipt occurred in this window.
 
 ## Unlinked-binary unblock, late-2026 browser/toolchain ranges, and generation 60 (2026-12-26)
 
