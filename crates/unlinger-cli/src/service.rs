@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use unlinger_macos::MacosSnapshotter;
 
 const SERVICE_SCHEMA_VERSION: u32 = 3;
 const PUBLIC_SERVICE_STATUS_SCHEMA_VERSION: u32 = 1;
+pub const PUBLIC_SERVICE_PRUNE_SCHEMA_VERSION: u32 = 1;
 const SERVICE_MANIFEST_SCHEMA_VERSION: u32 = 1;
 const SERVICE_TRANSACTION_SCHEMA_VERSION: u32 = 2;
 const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(120);
@@ -94,6 +96,16 @@ pub struct PublicServiceStatusReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<ServiceAcceptanceReport>,
     pub problem_count: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PublicPruneGenerationsReport {
+    pub schema_version: u32,
+    pub active_generation: u64,
+    pub kept_generations: Vec<u64>,
+    pub removed_generation_count: usize,
+    pub removed_failed_evidence_count: usize,
+    pub removed_logical_bytes: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -709,6 +721,345 @@ pub fn set_mode(paths: &LocalPaths, mode: DaemonMode) -> Result<ServiceStatusRep
     let layout = ServiceLayout::new(paths);
     recover_incomplete_install(paths, &layout, uid)?;
     set_mode_locked(paths, &layout, mode)
+}
+
+pub fn prune_generations(
+    paths: &LocalPaths,
+    keep: usize,
+) -> Result<PublicPruneGenerationsReport, ServiceError> {
+    if keep < 2 {
+        return Err(ServiceError::new(
+            "prune-generations requires --keep of at least 2",
+        ));
+    }
+    let uid = mutation_uid()?;
+    prepare_install_directories(paths)?;
+    let _lock = ServiceLock::acquire(&paths.service_lock)?;
+    let layout = ServiceLayout::new(paths);
+    if let Some(transaction) = read_optional_transaction(&layout.transaction)? {
+        if transaction.phase == TransactionPhase::Accepted {
+            finalize_accepted_lease(paths, &layout, &transaction)?;
+        } else {
+            return Err(ServiceError::new(
+                "refusing to prune generations while a candidate acceptance or rollback transaction is active",
+            ));
+        }
+    }
+    ensure_no_active_rollback_state(&layout)?;
+    let report = status(paths)?;
+    if !report.installed || !report.loaded || !report.healthy || report.acceptance.is_some() {
+        return Err(ServiceError::new(
+            "refusing to prune generations unless the managed service is installed, loaded, and healthy",
+        ));
+    }
+    let active_generation = report
+        .active_generation
+        .ok_or_else(|| ServiceError::new("managed service has no active generation"))?;
+    sync_managed_user_cli_symlink(paths, &layout, active_generation, uid)?;
+    prune_generations_locked(paths, &layout, active_generation, keep, uid)
+}
+
+fn ensure_no_active_rollback_state(layout: &ServiceLayout) -> Result<(), ServiceError> {
+    if path_entry_exists(&layout.transaction)? {
+        return Err(ServiceError::new(
+            "refusing to prune generations while a candidate acceptance or rollback transaction is active",
+        ));
+    }
+    if path_entry_exists(&layout.database_backup)?
+        || path_entry_exists(&layout.database_backup_pending)?
+    {
+        return Err(ServiceError::new(
+            "refusing to prune generations while rollback database material is present",
+        ));
+    }
+    Ok(())
+}
+
+fn user_home_from_paths(paths: &LocalPaths) -> Option<&Path> {
+    let app_support = &paths.application_support;
+    if app_support.file_name()?.to_str()? != "Unlinger" {
+        return None;
+    }
+    let app_support_parent = app_support.parent()?;
+    if app_support_parent.file_name()?.to_str()? != "Application Support" {
+        return None;
+    }
+    let library = app_support_parent.parent()?;
+    if library.file_name()?.to_str()? != "Library" {
+        return None;
+    }
+    library.parent()
+}
+
+fn user_cli_symlink_path(paths: &LocalPaths) -> Option<PathBuf> {
+    Some(
+        user_home_from_paths(paths)?
+            .join(".local")
+            .join("bin")
+            .join("unlinger"),
+    )
+}
+
+fn sync_managed_user_cli_symlink(
+    paths: &LocalPaths,
+    layout: &ServiceLayout,
+    active_generation: u64,
+    uid: u32,
+) -> Result<(), ServiceError> {
+    let Some(link_path) = user_cli_symlink_path(paths) else {
+        return Ok(());
+    };
+    let metadata = match fs::symlink_metadata(&link_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(ServiceError::context(
+                "could not inspect user CLI symlink",
+                error,
+            ));
+        }
+    };
+    if !metadata.file_type().is_symlink() || metadata.uid() != uid {
+        return Ok(());
+    }
+    let current_target = fs::read_link(&link_path)
+        .map_err(|error| ServiceError::context("could not read user CLI symlink", error))?;
+    if !current_target.starts_with(&layout.generations)
+        || current_target.file_name() != Some(std::ffi::OsStr::new("unlinger"))
+    {
+        return Ok(());
+    }
+    let bin_dir = link_path
+        .parent()
+        .ok_or_else(|| ServiceError::new("user CLI symlink has no parent directory"))?;
+    let bin_meta = fs::symlink_metadata(bin_dir).map_err(|error| {
+        ServiceError::context("could not inspect user CLI bin directory", error)
+    })?;
+    if !bin_meta.file_type().is_dir() || bin_meta.file_type().is_symlink() || bin_meta.uid() != uid
+    {
+        return Err(ServiceError::new(
+            "refusing to update user CLI symlink in an unsafe directory",
+        ));
+    }
+    let desired_target = layout.generation(active_generation).cli;
+    if current_target == desired_target {
+        return Ok(());
+    }
+    let staged = unique_peer_path(&link_path, "stage")?;
+    symlink(&desired_target, &staged)
+        .map_err(|error| ServiceError::context("could not stage user CLI symlink", error))?;
+    if let Err(error) = fs::rename(&staged, &link_path) {
+        let _ = fs::remove_file(&staged);
+        return Err(ServiceError::context(
+            "could not replace user CLI symlink",
+            error,
+        ));
+    }
+    sync_directory(bin_dir)
+}
+
+fn generation_from_path(path: &Path, generations_root: &Path) -> Option<u64> {
+    let relative = path.strip_prefix(generations_root).ok()?;
+    let first = relative.components().next()?.as_os_str().to_str()?;
+    first.parse::<u64>().ok()
+}
+
+fn failed_generation_number(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("generation-")?;
+    let digits = rest.split('-').next()?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+fn unseal_and_remove_dir_counting_bytes(directory: &Path, uid: u32) -> Result<u64, ServiceError> {
+    let metadata = fs::symlink_metadata(directory).map_err(|error| {
+        ServiceError::context("could not inspect directory scheduled for removal", error)
+    })?;
+    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() || metadata.uid() != uid
+    {
+        return Err(ServiceError::new(format!(
+            "refusing to remove non-directory or unowned entry {}",
+            directory.display()
+        )));
+    }
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).map_err(|error| {
+        ServiceError::context("could not unseal directory scheduled for removal", error)
+    })?;
+    let mut removed_bytes = 0_u64;
+    for entry in fs::read_dir(directory)
+        .map_err(|error| ServiceError::context("could not list directory for removal", error))?
+    {
+        let entry = entry.map_err(|error| {
+            ServiceError::context("could not inspect child scheduled for removal", error)
+        })?;
+        let path = entry.path();
+        let entry_meta = fs::symlink_metadata(&path).map_err(|error| {
+            ServiceError::context("could not inspect child metadata for removal", error)
+        })?;
+        if entry_meta.uid() != uid {
+            return Err(ServiceError::new(format!(
+                "refusing to remove unowned child {}",
+                path.display()
+            )));
+        }
+        if entry_meta.file_type().is_dir() && !entry_meta.file_type().is_symlink() {
+            removed_bytes =
+                removed_bytes.saturating_add(unseal_and_remove_dir_counting_bytes(&path, uid)?);
+        } else if entry_meta.file_type().is_file() || entry_meta.file_type().is_symlink() {
+            if entry_meta.file_type().is_file() {
+                removed_bytes = removed_bytes.saturating_add(entry_meta.len());
+            }
+            fs::remove_file(&path).map_err(|error| {
+                ServiceError::context("could not remove retired generation file", error)
+            })?;
+        } else {
+            return Err(ServiceError::new(format!(
+                "refusing to remove unsupported child {}",
+                path.display()
+            )));
+        }
+    }
+    fs::remove_dir(directory)
+        .map_err(|error| ServiceError::context("could not remove retired directory", error))?;
+    Ok(removed_bytes)
+}
+
+fn prune_generations_locked(
+    paths: &LocalPaths,
+    layout: &ServiceLayout,
+    active_generation: u64,
+    keep: usize,
+    uid: u32,
+) -> Result<PublicPruneGenerationsReport, ServiceError> {
+    let root_meta = fs::symlink_metadata(&layout.generations)
+        .map_err(|error| ServiceError::context("could not inspect generation root", error))?;
+    if !root_meta.file_type().is_dir()
+        || root_meta.file_type().is_symlink()
+        || root_meta.uid() != uid
+    {
+        return Err(ServiceError::new(
+            "refusing to prune an unsafe generation root",
+        ));
+    }
+    let mut all_generations = BTreeSet::new();
+    let mut stage_dirs = Vec::new();
+    for entry in fs::read_dir(&layout.generations)
+        .map_err(|error| ServiceError::context("could not list generation root", error))?
+    {
+        let entry =
+            entry.map_err(|error| ServiceError::context("could not inspect generation", error))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| ServiceError::context("could not inspect generation entry", error))?;
+        if !metadata.file_type().is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != uid
+        {
+            return Err(ServiceError::new(format!(
+                "refusing to prune unsafe generation entry {name}"
+            )));
+        }
+        if let Ok(number) = name.parse::<u64>() {
+            all_generations.insert(number);
+        } else if name.contains(".stage.") {
+            stage_dirs.push(path);
+        } else {
+            return Err(ServiceError::new(format!(
+                "refusing to prune unexpected generation entry {name}"
+            )));
+        }
+    }
+    if !all_generations.contains(&active_generation) {
+        return Err(ServiceError::new(format!(
+            "active generation {active_generation} is missing from generations directory"
+        )));
+    }
+    let mut retained = BTreeSet::new();
+    retained.insert(active_generation);
+    for generation in all_generations.iter().rev().take(keep) {
+        retained.insert(*generation);
+    }
+    if let Ok(current_exe) = std::env::current_exe()
+        && let Some(generation) = generation_from_path(&current_exe, &layout.generations)
+        && all_generations.contains(&generation)
+    {
+        retained.insert(generation);
+    }
+    if let Some(link_path) = user_cli_symlink_path(paths)
+        && let Ok(target) = fs::read_link(&link_path)
+        && let Some(generation) = generation_from_path(&target, &layout.generations)
+        && all_generations.contains(&generation)
+    {
+        retained.insert(generation);
+    }
+    let minimum_retained = retained.iter().copied().min().unwrap_or(active_generation);
+
+    let mut removed_generation_count = 0_usize;
+    let mut removed_failed_evidence_count = 0_usize;
+    let mut removed_logical_bytes = 0_u64;
+    for stage_dir in stage_dirs {
+        removed_logical_bytes = removed_logical_bytes
+            .saturating_add(unseal_and_remove_dir_counting_bytes(&stage_dir, uid)?);
+    }
+    for generation in &all_generations {
+        if retained.contains(generation) {
+            continue;
+        }
+        let dir = layout.generation(*generation).directory;
+        removed_logical_bytes =
+            removed_logical_bytes.saturating_add(unseal_and_remove_dir_counting_bytes(&dir, uid)?);
+        removed_generation_count += 1;
+    }
+    sync_directory(&layout.generations)?;
+
+    match fs::symlink_metadata(&layout.failed_generations) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() || meta.file_type().is_symlink() || meta.uid() != uid {
+                return Err(ServiceError::new(
+                    "refusing to prune an unsafe failed-generations directory",
+                ));
+            }
+            for entry in fs::read_dir(&layout.failed_generations).map_err(|error| {
+                ServiceError::context("could not list failed-generations directory", error)
+            })? {
+                let entry = entry.map_err(|error| {
+                    ServiceError::context("could not inspect failed-generation entry", error)
+                })?;
+                let name = entry.file_name();
+                let Some(number) = name.to_str().and_then(failed_generation_number) else {
+                    continue;
+                };
+                if number >= minimum_retained {
+                    continue;
+                }
+                let path = entry.path();
+                removed_logical_bytes = removed_logical_bytes
+                    .saturating_add(unseal_and_remove_dir_counting_bytes(&path, uid)?);
+                removed_failed_evidence_count += 1;
+            }
+            sync_directory(&layout.failed_generations)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ServiceError::context(
+                "could not inspect failed-generations directory",
+                error,
+            ));
+        }
+    }
+
+    Ok(PublicPruneGenerationsReport {
+        schema_version: PUBLIC_SERVICE_PRUNE_SCHEMA_VERSION,
+        active_generation,
+        kept_generations: retained.into_iter().collect(),
+        removed_generation_count,
+        removed_failed_evidence_count,
+        removed_logical_bytes,
+    })
 }
 
 pub fn uninstall(paths: &LocalPaths) -> Result<ServiceStatusReport, ServiceError> {
@@ -2762,7 +3113,13 @@ fn finalize_accepted_lease(
     remove_legacy_binaries(paths)?;
     remove_file_durable(&layout.database_backup)?;
     remove_file_durable(&layout.database_backup_pending)?;
-    remove_file_durable(&layout.transaction)
+    remove_file_durable(&layout.transaction)?;
+    sync_managed_user_cli_symlink(
+        paths,
+        layout,
+        transaction.candidate_generation,
+        current_uid(),
+    )
 }
 
 fn create_generation(
@@ -5359,5 +5716,92 @@ app.unlinger.daemon = {
         let error = validate_acceptance_install_mode(DaemonMode::Enforce)
             .expect_err("enforcement install must be refused");
         assert!(error.to_string().contains("report-only"));
+    }
+
+    #[test]
+    fn prune_generations_unseals_old_dirs_syncs_symlink_and_preserves_recent_evidence() {
+        let temp = TempDirectory::new();
+        let paths = LocalPaths::from_home(&temp.0).expect("paths");
+        let layout = ServiceLayout::new(&paths);
+        prepare_install_directories(&paths).expect("prepare directories");
+        fs::create_dir_all(&layout.failed_generations).expect("failed generations dir");
+        let uid = current_uid();
+
+        for generation in 1..=6_u64 {
+            let paths = layout.generation(generation);
+            fs::create_dir(&paths.directory).expect("gen dir");
+            fs::write(&paths.daemon, vec![b'd'; 128]).expect("daemon");
+            fs::write(&paths.cli, vec![b'c'; 64]).expect("cli");
+            fs::write(&paths.manifest, b"{}\n").expect("manifest");
+            fs::set_permissions(&paths.daemon, fs::Permissions::from_mode(0o500)).expect("mode");
+            fs::set_permissions(&paths.cli, fs::Permissions::from_mode(0o500)).expect("mode");
+            fs::set_permissions(&paths.manifest, fs::Permissions::from_mode(0o400)).expect("mode");
+            fs::set_permissions(&paths.directory, fs::Permissions::from_mode(0o500)).expect("mode");
+        }
+        let stage = layout.generations.join(".7.stage.1");
+        fs::create_dir(&stage).expect("stage dir");
+        fs::write(stage.join("partial"), b"tmp").expect("stage file");
+
+        for generation in [1_u64, 3, 5] {
+            let dir = layout
+                .failed_generations
+                .join(format!("generation-{generation}-123-abc-1"));
+            fs::create_dir(&dir).expect("failed dir");
+            fs::write(dir.join("history.sqlite3"), vec![b'h'; 256]).expect("db");
+        }
+
+        let bin_dir = temp.0.join(".local").join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let link = bin_dir.join("unlinger");
+        symlink(layout.generation(2).cli, &link).expect("create managed symlink");
+
+        sync_managed_user_cli_symlink(&paths, &layout, 6, uid).expect("sync symlink");
+        assert_eq!(
+            fs::read_link(&link).expect("read synced symlink"),
+            layout.generation(6).cli
+        );
+
+        let report =
+            prune_generations_locked(&paths, &layout, 6, 3, uid).expect("prune generations");
+        assert_eq!(report.schema_version, PUBLIC_SERVICE_PRUNE_SCHEMA_VERSION);
+        assert_eq!(report.active_generation, 6);
+        assert_eq!(report.kept_generations, vec![4, 5, 6]);
+        assert_eq!(report.removed_generation_count, 3);
+        assert_eq!(report.removed_failed_evidence_count, 2);
+        assert!(report.removed_logical_bytes >= 3 * (128 + 64 + 3) + 3 + 2 * 256);
+
+        assert!(!stage.exists());
+        for removed in [1_u64, 2, 3] {
+            assert!(!layout.generation(removed).directory.exists());
+        }
+        for kept in [4_u64, 5, 6] {
+            assert!(layout.generation(kept).directory.exists());
+        }
+        assert!(
+            !layout
+                .failed_generations
+                .join("generation-1-123-abc-1")
+                .exists()
+        );
+        assert!(
+            !layout
+                .failed_generations
+                .join("generation-3-123-abc-1")
+                .exists()
+        );
+        assert!(
+            layout
+                .failed_generations
+                .join("generation-5-123-abc-1")
+                .exists()
+        );
+
+        // Active transaction lease and rollback backup both refuse pruning.
+        let tx = InstallTransaction::new(7, None, None, false);
+        persist_transaction(&layout, &tx).expect("persist tx");
+        assert!(ensure_no_active_rollback_state(&layout).is_err());
+        fs::remove_file(&layout.transaction).expect("clear tx");
+        fs::write(&layout.database_backup, b"backup").expect("write backup");
+        assert!(ensure_no_active_rollback_state(&layout).is_err());
     }
 }

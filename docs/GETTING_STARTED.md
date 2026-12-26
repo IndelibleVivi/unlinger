@@ -122,9 +122,9 @@ Acceptance keeps report-only mode. After reviewing [support](SUPPORT.md) and [sa
 
 `enforce` 只授权四类有界操作。一是在全部既有保护、稳定性与生命周期门槛下清理已确认（CONFIRMED）的进程；二是只在一个被明确接纳的存储家族内删除目录：当前用户在 macOS 每用户临时目录旁的 `com.google.Chrome.code_sign_clone` clone 根，并且只限其中经扫描器接纳、连续两次观察保持同一身份、且被证明没有任何精确可执行文件/绝对 argv 路径或匹配的 `--type=code-sign-clone-cleanup` helper 引用的 `code_sign_clone.*` 候选目录。第三类是在原生锁保护下，每周对默认 `~/.cache/uv` 执行 `uv 0.11.20..=0.20.x cache prune`，包含 uv 自己的缓存执行环境；明确的锁忙碌拒绝会等待下一次 15 分钟观察机会。第四类是按周移除 Apple Silicon 上 Node `26.7.0+`（`v26.x`）默认编译缓存 bucket 中经过格式验证的普通文件，不删除目录，也不接管自定义缓存位置。浏览器 profile、下载、cookie、登录状态、项目 `.venv`、用户成果、其他用户的文件及未接纳的缓存家族仍不纳入。report-only 仅观察，不执行这四类变更。
 
-A timed-out mutation may already have committed: read `service status` before deciding what to do; do not blindly resend it. The installer does not create or update a PATH symlink. Keep the exact CLI path or deliberately update your shell entry when accepting a different generation.
+A timed-out mutation may already have committed: read `service status` before deciding what to do; do not blindly resend it. On acceptance, if `~/.local/bin/unlinger` is already a symlink pointing inside Unlinger's `generations/` directory, Unlinger atomically updates it to the accepted generation. To reclaim disk space from older retired generations and failed-generation snapshots after acceptance (when no rollback lease is pending), run `unlinger service prune-generations --keep 3 --json`.
 
-安装完成和接受 candidate 都不会自动开启清理。启用 enforcement 是独立操作，仍受全部保护与等待期约束。命令超时后先读状态，不要盲目重复发送；CLI 的 PATH 入口需要自己维护。
+安装完成和接受 candidate 都不会自动开启清理。启用 enforcement 是独立操作，仍受全部保护与等待期约束。命令超时后先读状态，不要盲目重复发送；接受新版时若 `~/.local/bin/unlinger` 已是指向 `generations/` 下的软链接，会自动切到新版，且可在无回滚租约时通过 `unlinger service prune-generations --keep 3 --json` 清理陈旧 generation 与历史失败快照。
 
 ## 4. App and removal / App 与卸载
 

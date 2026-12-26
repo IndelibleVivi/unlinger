@@ -109,8 +109,20 @@ enum ServiceCommand {
     RestartReportOnly(OutputArgs),
     /// Change the managed daemon between report-only and enforce mode.
     SetMode(ServiceSetModeArgs),
+    /// Remove retired sealed service generations and older failed-generation snapshots.
+    PruneGenerations(ServicePruneGenerationsArgs),
     /// Unload the LaunchAgent and remove service binaries while preserving history and logs.
     Uninstall(OutputArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+struct ServicePruneGenerationsArgs {
+    /// Number of newest installed generations to retain (minimum 2, including active).
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(2..=64))]
+    keep: u64,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -649,6 +661,23 @@ fn service_command(paths: &LocalPaths, arguments: ServiceArgs) -> Result<(), Box
         ServiceCommand::SetMode(arguments) => {
             let report = service::set_mode(paths, arguments.mode.into())?;
             print_service_status(&report, arguments.json)?;
+        }
+        ServiceCommand::PruneGenerations(arguments) => {
+            let report = service::prune_generations(paths, usize::try_from(arguments.keep)?)?;
+            if arguments.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Pruned {} retired generation(s) and {} failed-generation snapshot(s) ({} logical bytes).",
+                    report.removed_generation_count,
+                    report.removed_failed_evidence_count,
+                    report.removed_logical_bytes
+                );
+                println!(
+                    "Active generation: {}; kept: {:?}",
+                    report.active_generation, report.kept_generations
+                );
+            }
         }
         ServiceCommand::Uninstall(output) => {
             let report = service::uninstall(paths)?;
@@ -1683,6 +1712,31 @@ mod tests {
             restart.command,
             ServiceCommand::RestartReportOnly(OutputArgs { json: true })
         ));
+
+        let prune = Cli::try_parse_from([
+            "unlinger",
+            "service",
+            "prune-generations",
+            "--keep",
+            "4",
+            "--json",
+        ])
+        .expect("prune generations command");
+        let Commands::Service(prune) = prune.command else {
+            panic!("service command");
+        };
+        assert!(matches!(
+            prune.command,
+            ServiceCommand::PruneGenerations(ServicePruneGenerationsArgs {
+                keep: 4,
+                json: true,
+            })
+        ));
+
+        assert!(
+            Cli::try_parse_from(["unlinger", "service", "prune-generations", "--keep", "1"])
+                .is_err()
+        );
     }
 
     #[test]

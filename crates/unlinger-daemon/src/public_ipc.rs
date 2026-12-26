@@ -205,7 +205,7 @@ fn project_browser_overview(
                     .last_attempt
                     .as_ref()
                     .is_some_and(|attempt| attempt.outcome == public::ToolCacheOutcome::Running)
-                && crate::ipc::storage_cleanup_gate_open(&source.status);
+                && crate::ipc::tool_cache_overview_lifecycle_open(&source.status);
             cache
         });
     let tool_cache_maintenance = control.store().retired_npm_cache_maintenance()?;
@@ -220,7 +220,7 @@ fn project_browser_overview(
                     .last_attempt
                     .as_ref()
                     .is_some_and(|attempt| attempt.outcome == public::ToolCacheOutcome::Running)
-                && crate::ipc::storage_cleanup_gate_open(&source.status);
+                && crate::ipc::tool_cache_overview_lifecycle_open(&source.status);
             Box::new(cache)
         });
     let settlement_impact = source
@@ -1212,6 +1212,67 @@ mod tests {
         assert!(!state.automatic_maintenance_eligible);
         assert!(state.last_attempt.is_none());
         assert!(overview(&control).uv_cache_maintenance.is_none());
+    }
+
+    #[test]
+    fn cache_overview_eligibility_ignores_concurrent_scan_and_storage_but_respects_pause() {
+        let store = test_store("cache-concurrency");
+        store
+            .record_tool_cache_observation(2_900, public::ToolCacheAvailability::Available)
+            .unwrap();
+        store
+            .record_node_compile_cache_observation(2_900, public::ToolCacheAvailability::Available)
+            .unwrap();
+        let mut status = DaemonStatus::new(DaemonMode::Enforce, std::process::id());
+        status.healthy = true;
+        status.ready = true;
+        status.startup_state = StartupState::ReadyEnforce;
+        status.set_effective_mode(DaemonMode::Enforce);
+        status.enforcement_epoch = Some("overview-epoch".to_owned());
+        status.latest_observation_at_unix_millis = Some(100);
+        let control = ControlPlane::new(store, status).unwrap();
+
+        let _cycle = control.begin_observation_cycle(3_000).unwrap();
+        let (storage, _storage_epoch) = control
+            .start_storage_cleanup_if_ready_enforce(3_000, &attempt_facts())
+            .unwrap()
+            .unwrap();
+        let concurrent = overview(&control);
+        assert!(
+            concurrent
+                .uv_cache_maintenance
+                .unwrap()
+                .automatic_maintenance_eligible
+        );
+        assert!(
+            concurrent
+                .node_compile_cache_maintenance
+                .unwrap()
+                .automatic_maintenance_eligible
+        );
+
+        control
+            .handle_at(
+                crate::IpcCommand::Pause {
+                    duration_millis: 1_000,
+                },
+                3_001,
+            )
+            .unwrap();
+        let paused = overview(&control);
+        assert!(
+            !paused
+                .uv_cache_maintenance
+                .unwrap()
+                .automatic_maintenance_eligible
+        );
+        assert!(
+            !paused
+                .node_compile_cache_maintenance
+                .unwrap()
+                .automatic_maintenance_eligible
+        );
+        control.finish_storage_action(&storage).unwrap();
     }
 
     fn report(state: IncidentState) -> IncidentReport {

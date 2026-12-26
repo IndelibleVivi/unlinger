@@ -256,6 +256,16 @@ impl DaemonStatus {
             || self.cache_activity.is_some()
             || self.storage_activity.is_some();
     }
+    /// True only when `cleanup_in_progress` was flipped directly without any
+    /// attributed process/cache/storage owner. Keeps fail-closed behavior for
+    /// synthetic or malformed status values while letting attributed lanes run
+    /// concurrently with routine scans and sibling maintenance lanes.
+    fn has_unattributed_cleanup_flag(&self) -> bool {
+        self.cleanup_in_progress
+            && self.process_activity.is_none()
+            && self.cache_activity.is_none()
+            && self.storage_activity.is_none()
+    }
     /// Browser phase describes browser/process work only. Cache and storage
     /// activity are non-browser maintenance, so they never force a browser
     /// `Reclaiming` phase on their own.
@@ -1159,19 +1169,13 @@ impl ControlPlane {
         epoch: &str,
     ) -> bool {
         self.status.lock().is_ok_and(|status| {
-            if !status.storage_activity.as_ref().is_some_and(|activity| {
+            status.storage_activity.as_ref().is_some_and(|activity| {
                 activity.token == prepared.attempt_token()
                     && activity.epoch == epoch
                     && !activity.cancel_requested
-            }) {
-                return false;
-            }
-            let mut gate = status.clone();
-            gate.storage_activity = None;
-            gate.process_activity = None;
-            gate.scan_in_progress = false;
-            gate.refresh_cleanup_activity();
-            storage_cleanup_gate_open(&gate) && gate.enforcement_epoch.as_deref() == Some(epoch)
+            }) && enforce_maintenance_lifecycle_open(&status)
+                && !status.has_unattributed_cleanup_flag()
+                && status.enforcement_epoch.as_deref() == Some(epoch)
         })
     }
 
@@ -1247,7 +1251,7 @@ impl ControlPlane {
     {
         self.expire_pause(now)?;
         let mut status = self.lock_status()?;
-        if !storage_cleanup_gate_open(&status) {
+        if !tool_cache_cleanup_gate_open(&status) {
             return Ok(None);
         }
         let prepared = if node {
@@ -1278,19 +1282,13 @@ impl ControlPlane {
         epoch: &str,
     ) -> bool {
         self.status.lock().is_ok_and(|status| {
-            if !status.cache_activity.as_ref().is_some_and(|activity| {
+            status.cache_activity.as_ref().is_some_and(|activity| {
                 activity.token == prepared.token()
                     && activity.epoch == epoch
                     && !activity.cancel_requested
-            }) {
-                return false;
-            }
-            let mut gate = status.clone();
-            gate.cache_activity = None;
-            gate.process_activity = None;
-            gate.scan_in_progress = false;
-            gate.refresh_cleanup_activity();
-            storage_cleanup_gate_open(&gate) && gate.enforcement_epoch.as_deref() == Some(epoch)
+            }) && enforce_maintenance_lifecycle_open(&status)
+                && !status.has_unattributed_cleanup_flag()
+                && status.enforcement_epoch.as_deref() == Some(epoch)
         })
     }
 
@@ -1992,8 +1990,15 @@ mod control_plane_tests {
         status.startup_state = StartupState::ReadyEnforce;
         status.set_effective_mode(DaemonMode::Enforce);
         assert!(storage_cleanup_gate_open(&status));
+        assert!(tool_cache_cleanup_gate_open(&status));
 
-        for blocked in ["report_only", "paused", "draining", "scan", "cleanup"] {
+        for blocked in [
+            "report_only",
+            "paused",
+            "draining",
+            "storage_activity",
+            "unattributed_cleanup",
+        ] {
             let mut blocked_status = status.clone();
             match blocked {
                 "report_only" => {
@@ -2002,8 +2007,15 @@ mod control_plane_tests {
                 }
                 "paused" => blocked_status.paused_until_unix_millis = Some(11),
                 "draining" => blocked_status.draining = true,
-                "scan" => blocked_status.scan_in_progress = true,
-                "cleanup" => blocked_status.cleanup_in_progress = true,
+                "storage_activity" => {
+                    blocked_status.storage_activity = Some(StorageActivity {
+                        token: "storage-token".to_owned(),
+                        epoch: "unmanaged-explicit-1".to_owned(),
+                        cancel_requested: false,
+                    });
+                    blocked_status.refresh_cleanup_activity();
+                }
+                "unattributed_cleanup" => blocked_status.cleanup_in_progress = true,
                 _ => unreachable!(),
             }
             assert!(
@@ -2011,6 +2023,116 @@ mod control_plane_tests {
                 "{blocked} must prevent clone mutation"
             );
         }
+
+        let mut report_only = status.clone();
+        report_only.startup_state = StartupState::ReadyReportOnly;
+        report_only.set_effective_mode(DaemonMode::ReportOnly);
+
+        // Routine scans and attributed sibling lanes must not block storage or
+        // cache maintenance entry.
+        for concurrent in ["scan", "process_activity", "cache_activity"] {
+            let mut enforce_concurrent = status.clone();
+            let mut report_concurrent = report_only.clone();
+            match concurrent {
+                "scan" => {
+                    enforce_concurrent.scan_in_progress = true;
+                    report_concurrent.scan_in_progress = true;
+                }
+                "process_activity" => {
+                    enforce_concurrent.process_activity = Some("proc-token".to_owned());
+                    enforce_concurrent.refresh_cleanup_activity();
+                    report_concurrent.process_activity = Some("proc-token".to_owned());
+                    report_concurrent.refresh_cleanup_activity();
+                }
+                "cache_activity" => {
+                    enforce_concurrent.cache_activity = Some(ToolCacheActivity {
+                        token: "cache-token".to_owned(),
+                        epoch: "unmanaged-explicit-1".to_owned(),
+                        cancel_requested: false,
+                    });
+                    enforce_concurrent.refresh_cleanup_activity();
+                    report_concurrent.cache_activity = Some(ToolCacheActivity {
+                        token: "cache-token".to_owned(),
+                        epoch: "unmanaged-explicit-1".to_owned(),
+                        cancel_requested: false,
+                    });
+                    report_concurrent.refresh_cleanup_activity();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                storage_cleanup_gate_open(&enforce_concurrent),
+                "{concurrent} must not block enforce storage maintenance"
+            );
+            assert!(
+                storage_cleanup_report_only_gate_open(&report_concurrent),
+                "{concurrent} must not block report-only storage observation"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_and_cache_run_concurrently_with_scan_and_pause_cancels_both() {
+        let temp = TempState::new();
+        let store = HistoryStore::open(temp.0.join("concurrent.sqlite3")).expect("open history");
+        let mut status = DaemonStatus::new(DaemonMode::Enforce, std::process::id());
+        status.healthy = true;
+        status.ready = true;
+        status.startup_state = StartupState::ReadyEnforce;
+        status.set_effective_mode(DaemonMode::Enforce);
+        status.enforcement_epoch = Some("concurrent-epoch".to_owned());
+        let control = ControlPlane::new(store, status).expect("create control plane");
+
+        let cycle = control.begin_observation_cycle(10).expect("begin scan");
+        assert!(control.status().unwrap().scan_in_progress);
+        let (cache_prepared, child, cache_epoch) = control
+            .start_tool_cache_if_ready_enforce(10, |_token, _epoch| Ok(()))
+            .expect("start cache during scan")
+            .expect("cache gate open");
+        assert!(child.is_ok());
+
+        assert_eq!(
+            control.storage_cleanup_state_at(10).unwrap(),
+            (DaemonMode::Enforce, true)
+        );
+        let facts = StorageCleanupAttemptFacts {
+            planned_candidate_count: 1,
+            before_candidate_count: 2,
+            before_logical_bytes: 1024,
+        };
+        let (storage_prepared, storage_epoch) = control
+            .start_storage_cleanup_if_ready_enforce(10, &facts)
+            .expect("start storage during scan and cache")
+            .expect("storage gate open");
+        assert!(
+            control
+                .start_storage_cleanup_if_ready_enforce(11, &facts)
+                .expect("overlap check")
+                .is_none(),
+            "overlapping storage cleanup must stay blocked"
+        );
+        assert!(control.storage_action_may_continue(&storage_prepared, &storage_epoch));
+        assert!(control.tool_cache_action_may_continue(&cache_prepared, &cache_epoch));
+        assert!(control.status().unwrap().cleanup_in_progress);
+
+        control
+            .handle_at(
+                IpcCommand::Pause {
+                    duration_millis: 1_000,
+                },
+                12,
+            )
+            .expect("pause cancels both lanes");
+        assert!(!control.storage_action_may_continue(&storage_prepared, &storage_epoch));
+        assert!(!control.tool_cache_action_may_continue(&cache_prepared, &cache_epoch));
+
+        control.finish_storage_action(&storage_prepared).unwrap();
+        control.finish_tool_cache_action(&cache_prepared).unwrap();
+        control.finish_observation_cycle(&cycle, true);
+        control
+            .update_status(|status| status.scan_in_progress = false)
+            .unwrap();
+        assert!(!control.status().unwrap().cleanup_in_progress);
     }
 
     #[test]
@@ -2631,7 +2753,7 @@ fn signal_gate_matches(status: &DaemonStatus, enforcement_epoch: &str) -> bool {
             && status.armed_generation == status.activation_generation)
 }
 
-pub(crate) fn storage_cleanup_gate_open(status: &DaemonStatus) -> bool {
+pub(crate) fn enforce_maintenance_lifecycle_open(status: &DaemonStatus) -> bool {
     status.healthy
         && status.ready
         && status.startup_state == StartupState::ReadyEnforce
@@ -2641,20 +2763,38 @@ pub(crate) fn storage_cleanup_gate_open(status: &DaemonStatus) -> bool {
             || (status.activation_generation.is_some()
                 && status.armed_generation == status.activation_generation))
         && !status.draining
-        && !status.scan_in_progress
-        && !status.cleanup_in_progress
         && status.paused_until_unix_millis.is_none()
 }
 
-fn storage_cleanup_report_only_gate_open(status: &DaemonStatus) -> bool {
+fn report_only_maintenance_lifecycle_open(status: &DaemonStatus) -> bool {
     status.healthy
         && status.ready
         && status.startup_state == StartupState::ReadyReportOnly
         && status.effective_mode() == DaemonMode::ReportOnly
         && !status.draining
-        && !status.scan_in_progress
-        && !status.cleanup_in_progress
         && status.paused_until_unix_millis.is_none()
+}
+
+pub(crate) fn storage_cleanup_gate_open(status: &DaemonStatus) -> bool {
+    enforce_maintenance_lifecycle_open(status)
+        && status.storage_activity.is_none()
+        && !status.has_unattributed_cleanup_flag()
+}
+
+fn storage_cleanup_report_only_gate_open(status: &DaemonStatus) -> bool {
+    report_only_maintenance_lifecycle_open(status)
+        && status.storage_activity.is_none()
+        && !status.has_unattributed_cleanup_flag()
+}
+
+pub(crate) fn tool_cache_cleanup_gate_open(status: &DaemonStatus) -> bool {
+    enforce_maintenance_lifecycle_open(status)
+        && status.cache_activity.is_none()
+        && !status.has_unattributed_cleanup_flag()
+}
+
+pub(crate) fn tool_cache_overview_lifecycle_open(status: &DaemonStatus) -> bool {
+    enforce_maintenance_lifecycle_open(status) && !status.has_unattributed_cleanup_flag()
 }
 
 fn fresh_instance_id(pid: u32, now_unix_millis: u64) -> String {

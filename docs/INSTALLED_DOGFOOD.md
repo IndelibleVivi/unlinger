@@ -109,7 +109,7 @@ Only after the owner accepts the observed candidate may the retained prior gener
 <startup-volume-candidate-cli-path> service accept-candidate --json
 ```
 
-`accept-candidate` is the durable linearization point. A crash before durable `accepted` restores the prior report-only generation; a crash after it finishes cleanup and must not reinterpret the candidate as rollback-eligible.
+`accept-candidate` is the durable linearization point. A crash before durable `accepted` restores the prior report-only generation; a crash after it finishes cleanup and must not reinterpret the candidate as rollback-eligible. Acceptance also updates an existing managed `~/.local/bin/unlinger` symlink pointing into `generations/`. When no transaction lease or rollback database backup remains and the managed service is healthy, `unlinger service prune-generations --keep 3 --json` unseals and removes older retired generations and older failed-generation snapshots.
 
 ## Claim boundary
 
